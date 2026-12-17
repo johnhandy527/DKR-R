@@ -39,7 +39,7 @@ add_library(
     "${game}/runtime_support.cpp"
 )
 target_compile_options(DKRIosCompileCheck PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-target_compile_definitions(DKRIosCompileCheck PRIVATE DKR_RELEASE_VERSION="${DKR_RELEASE_VERSION}")
+dkr_ios_set_build_identity(DKRIosCompileCheck)
 target_include_directories(
     DKRIosCompileCheck
     PRIVATE "${rt64}/src/contrib" "${rt64}/src/contrib/nativefiledialog-extended/src/include"

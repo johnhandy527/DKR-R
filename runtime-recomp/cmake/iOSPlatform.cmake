@@ -34,6 +34,10 @@ set(DKR_IOS_NFD_SOURCE
     FORCE
 )
 
+function(dkr_ios_set_build_identity target)
+    target_compile_definitions(${target} PRIVATE DKR_RELEASE_VERSION="${DKR_RELEASE_VERSION}")
+endfunction()
+
 function(dkr_ios_finish target)
     if(
         NOT DKR_RELEASE_VERSION
@@ -52,6 +56,7 @@ function(dkr_ios_finish target)
     configure_file("${DKRPORT_ROOT}/packaging/ios/Info.plist.in" "${plist_dir}/Info.plist" @ONLY)
 
     target_compile_definitions(${target} PRIVATE DKR_IOS=1)
+    dkr_ios_set_build_identity(${target})
     target_sources(
         ${target}
         PRIVATE

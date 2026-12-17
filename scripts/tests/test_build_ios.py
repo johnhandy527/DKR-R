@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PREPARED_INPUTS = ROOT / "runtime-recomp/cmake/PreparedInputs.cmake"
 HOST_SHADERS = ROOT / "runtime-recomp/cmake/ios/HostShaders.cmake"
+IOS_PLATFORM = ROOT / "runtime-recomp/cmake/iOSPlatform.cmake"
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("cmake"), "POSIX and CMake required")
@@ -195,6 +196,32 @@ class IOSBuildInputsTests(unittest.TestCase):
             self.trace.read_text(),
             f"{rt64}/src/contrib/dxc/lib/x64:{self.root}/host zlib",
         )
+
+    @unittest.skipUnless(shutil.which("cc"), "C compiler required")
+    def test_app_target_compiles_with_the_configured_release_identity(self):
+        source = self.root / "app version probe"
+        source.mkdir()
+        platform_sources = IOS_PLATFORM.parent.parent / "src/ios"
+        sdl = self.root / "dependencies/sdl2"
+        sdl.mkdir(parents=True)
+        (sdl / "CMakeLists.txt").write_text(
+            "add_library(SDL2::SDL2 INTERFACE IMPORTED GLOBAL)\nadd_library(SDL2::SDL2main INTERFACE IMPORTED GLOBAL)\n"
+        )
+        (source / "version.c").write_text('const char *identity = "arm64 " DKR_RELEASE_VERSION;\n')
+        (source / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(ios_app_probe C)\n"
+            "set(IOS TRUE)\nset(DKR_RUNTIME_BUILD_RT64 OFF)\n"
+            'set(DKR_RELEASE_VERSION "1.0.18")\nset(DKR_RELEASE_VERSION_NUMERIC "1.0.18")\n'
+            f'set(DKRPORT_ROOT "{ROOT.as_posix()}")\nset(DKR_DEPENDENCIES_DIR "{sdl.parent.as_posix()}")\n'
+            f'include("{IOS_PLATFORM.as_posix()}")\n'
+            f'set_source_files_properties("{platform_sources.as_posix()}/ios_platform.mm" '
+            f'"{platform_sources.as_posix()}/ios_metal_layer.mm" PROPERTIES HEADER_FILE_ONLY TRUE)\n'
+            "add_library(app STATIC version.c)\ndkr_ios_finish(app)\n"
+        )
+        build = self.root / "app version build"
+        for command in (["-S", str(source), "-B", str(build)], ["--build", str(build)]):
+            subprocess.run([shutil.which("cmake"), *command], check=True, capture_output=True, text=True)
+        self.assertIn(b"arm64 1.0.18", (build / "libDKR-R.a").read_bytes())
 
 
 if __name__ == "__main__":

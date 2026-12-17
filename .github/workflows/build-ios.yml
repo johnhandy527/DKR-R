@@ -167,6 +167,8 @@ jobs:
             xcrun --sdk iphoneos --show-sdk-version
             xcrun --sdk iphoneos --show-sdk-path
           } | tee build/ios-compile/toolchain.txt
+      - name: Verify iOS build configuration
+        run: python3 scripts/tests/test_build_ios.py
       - name: Configure actual iPhoneOS sources without ROM payloads
         run: |
           cmake -S runtime-recomp/tests/ios_compile -B build/ios-compile -G Ninja \
