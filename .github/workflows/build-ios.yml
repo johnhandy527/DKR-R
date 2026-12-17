@@ -31,6 +31,30 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - uses: ./.github/actions/prepare-dependencies # zizmor: ignore[self-repository] -- checkout uses this workflow revision.
+        with:
+          profile: ios
+      - name: Verify the host shader compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew list --versions zlib >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install zlib
+          host_zlib="$(brew --prefix zlib)/lib/libz.dylib"
+          test -f "$host_zlib"
+          printf 'DKR_IOS_HOST_ZLIB_LIBRARY=%s\n' "$host_zlib" >> "$GITHUB_ENV"
+          case "$(uname -m)" in
+            x86_64) dxc_arch=x64 ;;
+            arm64) dxc_arch=arm64 ;;
+            *) echo 'Unsupported host architecture.' >&2; exit 1 ;;
+          esac
+          dxc_root="$GITHUB_WORKSPACE/extern/rt64/src/contrib/dxc"
+          shader_dir="$(mktemp -d)"
+          trap 'rm -rf "$shader_dir"' EXIT
+          printf '%s\n' 'float4 PSMain() : SV_Target { return float4(1, 0, 0, 1); }' > "$shader_dir/test.hlsl"
+          DYLD_LIBRARY_PATH="$dxc_root/lib/$dxc_arch:$(dirname "$host_zlib")" \
+            "$dxc_root/bin/$dxc_arch/dxc-macos" -spirv -T ps_6_0 -E PSMain \
+            "$shader_dir/test.hlsl" /Fo "$shader_dir/test.spv"
+          test -s "$shader_dir/test.spv"
       - name: Download and validate the supplied ROMs
         shell: bash
         env:

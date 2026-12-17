@@ -25,6 +25,7 @@ if(NOT EXISTS "${DKR_DEPENDENCIES_DIR}/sdl2/CMakeLists.txt")
 endif()
 add_subdirectory("${DKR_DEPENDENCIES_DIR}/sdl2" "${CMAKE_BINARY_DIR}/sdl2" EXCLUDE_FROM_ALL)
 list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/ios")
+set(CMAKE_PROJECT_plume_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/ios/HostShaders.cmake")
 
 set(DKR_IOS_NFD_SOURCE
     "${CMAKE_CURRENT_LIST_DIR}/../src/ios/ios_file_dialog.mm"

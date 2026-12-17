@@ -38,6 +38,14 @@ generated_v77="${DKR_IOS_V77_GENERATED_SOURCE:-${project_root}/build/prepared/ge
 generated_v80="${DKR_IOS_V80_GENERATED_SOURCE:-${project_root}/build/prepared/generated-v80}"
 host_dir="${project_root}/build/ios-host-tools"
 build_dir="${DKR_IOS_BUILD_DIR:-${project_root}/build/dkr-runtime-ios}"
+host_zlib="${DKR_IOS_HOST_ZLIB_LIBRARY:-}"
+if [[ -z "$host_zlib" ]] && command -v brew >/dev/null; then
+  host_zlib="$(brew --prefix zlib)/lib/libz.dylib"
+fi
+[[ -f "$host_zlib" ]] || {
+  echo 'A macOS zlib dylib is required for the host shader compiler. Install Homebrew zlib or set DKR_IOS_HOST_ZLIB_LIBRARY.' >&2
+  exit 1
+}
 
 [[ "$version" =~ ^([1-9][0-9]{0,3})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-rc[1-9][0-9]*)?(\+[0-9A-Za-z.-]+)?$ ]] || {
   echo "iOS packaging needs major.minor.patch (optionally -rcN), with major 1–9999 and minor/patch 0–99 (got ${version})." >&2
@@ -122,6 +130,7 @@ cmake -S "${project_root}/runtime-recomp" -B "${build_dir}" -G Ninja \
   -DDKR_RUNTIME_BUILD_SDL3_INPUT_HOST=OFF \
   -DDKRPORT_ROOT="${project_root}" \
   -DDKR_RELEASE_VERSION="${version}" \
+  -DDKR_IOS_HOST_ZLIB_LIBRARY="${host_zlib}" \
   -DDKR_PREPARED_DIR="${prepared_dir}" \
   -DDKR_GENERATED_SOURCE_V77="${generated_v77}" \
   -DDKR_GENERATED_SOURCE_V80="${generated_v80}" \

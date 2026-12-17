@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PREPARED_INPUTS = ROOT / "runtime-recomp/cmake/PreparedInputs.cmake"
+HOST_SHADERS = ROOT / "runtime-recomp/cmake/ios/HostShaders.cmake"
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("cmake"), "POSIX and CMake required")
@@ -37,6 +38,9 @@ class IOSBuildInputsTests(unittest.TestCase):
         )
         for name in ("file_to_c", "spirv_cross_msl"):
             self.executable(self.root / "build/ios-host-tools" / name, "exit 0")
+        host_zlib = self.root / "host zlib/libz.dylib"
+        host_zlib.parent.mkdir()
+        host_zlib.touch()
         self.env = os.environ.copy()
         for name in ("DKR_IOS_V77_GENERATED_SOURCE", "DKR_IOS_V80_GENERATED_SOURCE", "DKR_IOS_BUILD_DIR"):
             self.env.pop(name, None)
@@ -46,6 +50,7 @@ class IOSBuildInputsTests(unittest.TestCase):
             DKR_TEST_TRACE=str(self.trace),
             DKR_MACOS_LOCK_ENTRY=str(self.root / "scripts/build-ios.sh"),
             CMAKE_BUILD_PARALLEL_LEVEL="1",
+            DKR_IOS_HOST_ZLIB_LIBRARY=str(host_zlib),
         )
 
     @staticmethod
@@ -135,6 +140,61 @@ class IOSBuildInputsTests(unittest.TestCase):
         cache = self.prepared_cache(args)
         self.assertNotIn(f"{bundle}/camera-kernel-v77", cache)
         self.assertNotIn(f"{bundle}/owned-v77", cache)
+
+    def test_host_shader_command_uses_host_architecture_and_zlib(self):
+        probe = self.root / "host-shader-probe.cmake"
+        probe.write_text(
+            "set(IOS TRUE)\n"
+            f'set(DKR_RT64_SOURCE "{self.root.as_posix()}/rt64")\n'
+            f'set(DKR_IOS_HOST_ZLIB_LIBRARY "{(self.root / "host zlib/libz.dylib").as_posix()}")\n'
+            "function(select_shader)\n"
+            f'  include("{HOST_SHADERS.as_posix()}")\n'
+            "endfunction()\nselect_shader()\n"
+            'list(JOIN DXC "|" command)\n'
+            'file(WRITE "${OUTPUT}" "${command}")\n'
+        )
+        for host, expected in (("x86_64", "x64"), ("arm64", "arm64")):
+            output = self.root / f"shader-command-{host}"
+            subprocess.run(
+                [
+                    shutil.which("cmake"),
+                    f"-DCMAKE_HOST_SYSTEM_PROCESSOR={host}",
+                    f"-DOUTPUT={output}",
+                    "-P",
+                    str(probe),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            command = output.read_text()
+            self.assertIn(f"rt64/src/contrib/dxc/lib/{expected}:{self.root}/host zlib", command)
+            self.assertIn(f"rt64/src/contrib/dxc/bin/{expected}/dxc-macos", command)
+
+    def test_host_shader_hook_runs_from_a_child_project(self):
+        source = self.root / "shader source"
+        (source / "plume").mkdir(parents=True)
+        rt64 = self.root / "rt64"
+        compiler = rt64 / "src/contrib/dxc/bin/x64/dxc-macos"
+        self.executable(compiler, 'printf "%s" "$DYLD_LIBRARY_PATH" > "$DKR_TEST_TRACE"')
+        (source / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(rt64 NONE)\n"
+            'set(CMAKE_HOST_SYSTEM_PROCESSOR "x86_64")\n'
+            "set(IOS TRUE)\n"
+            f'set(DKR_RT64_SOURCE "{rt64.as_posix()}")\n'
+            f'set(DKR_IOS_HOST_ZLIB_LIBRARY "{(self.root / "host zlib/libz.dylib").as_posix()}")\n'
+            f'set(CMAKE_PROJECT_plume_INCLUDE "{HOST_SHADERS.as_posix()}")\n'
+            'add_subdirectory("plume")\n'
+            "add_custom_target(shader_probe ALL COMMAND ${DXC} VERBATIM)\n"
+        )
+        (source / "plume/CMakeLists.txt").write_text("project(plume NONE)\n")
+        build = self.root / "shader build"
+        for command in (["-S", str(source), "-B", str(build)], ["--build", str(build)]):
+            subprocess.run([shutil.which("cmake"), *command], check=True, env=self.env, capture_output=True, text=True)
+        self.assertEqual(
+            self.trace.read_text(),
+            f"{rt64}/src/contrib/dxc/lib/x64:{self.root}/host zlib",
+        )
 
 
 if __name__ == "__main__":
