@@ -80,16 +80,29 @@ jobs:
           from pathlib import Path
           import sys
           sys.path.insert(0, 'scripts')
-          from compose_payloads import normalise_rom
+          from compose_payloads import ComposeError, normalise_rom
 
           directory = Path(sys.argv[1])
-          for revision in (77, 80):
-              source = directory / f'v{revision}.input'
+          found = {}
+          for supplied in (77, 80):
+              source = directory / f'v{supplied}.input'
               data = source.read_bytes()
               if data[:4] not in (bytes.fromhex('80371240'), bytes.fromhex('37804012'), bytes.fromhex('40123780')):
                   source.write_bytes(base64.b64decode(b''.join(data.split()), validate=True))
-              normalise_rom(source, directory / f'v{revision}.z64', revision)
+              for revision in (77, 80):
+                  try:
+                      normalise_rom(source, directory / f'v{revision}.z64', revision)
+                  except ComposeError:
+                      continue
+                  if revision in found:
+                      raise SystemExit(f'Both links point to US v{revision}; one of each revision is required.')
+                  found[revision] = supplied
+                  break
+              else:
+                  raise SystemExit(f'DKR_ROM_V{supplied}_URL does not contain a supported US ROM.')
               source.unlink()
+          if found[77] != 77:
+              print('ROM links were swapped; revisions were matched by checksum.')
           PY
       - name: Prepare payloads and build the device IPA
         shell: bash
