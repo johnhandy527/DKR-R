@@ -12,7 +12,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/coderabbit/diddy-kong-racing-ipa-v1-0-18/9b5019b5' && format('-{0}', github.sha) || '' }}
   cancel-in-progress: true
 jobs:
   package-ios:
@@ -20,7 +20,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.build_ipa) ||
       (github.event_name == 'push' && github.ref == 'refs/heads/coderabbit/diddy-kong-racing-ipa-v1-0-18/9b5019b5' &&
        startsWith(github.event.head_commit.message, 'Build iOS IPA:'))
-    runs-on: macos-15
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/coderabbit/diddy-kong-racing-ipa-v1-0-18/9b5019b5' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 360
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 3
@@ -110,7 +110,7 @@ jobs:
           if-no-files-found: error
           path: dist/DKR-R-*-iOS-arm64.ipa
   ios:
-    runs-on: macos-15
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/coderabbit/diddy-kong-racing-ipa-v1-0-18/9b5019b5' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 20
     defaults:
       run:
