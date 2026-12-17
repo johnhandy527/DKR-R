@@ -34,8 +34,8 @@ unset DKR_MACOS_LOCK_ENTRY
 
 jobs="$(dkr_apple_build_jobs)"
 version="${DKR_RELEASE_VERSION:-$(tr -d '\r\n' <"${project_root}/VERSION")}"
-generated_v77="${DKR_IOS_V77_GENERATED_SOURCE:-${project_root}/build/generated/v77/RecompiledFuncs}"
-generated_v80="${DKR_IOS_V80_GENERATED_SOURCE:-${project_root}/build/generated/v80/RecompiledFuncs}"
+generated_v77="${DKR_IOS_V77_GENERATED_SOURCE:-${project_root}/build/prepared/generated-v77}"
+generated_v80="${DKR_IOS_V80_GENERATED_SOURCE:-${project_root}/build/prepared/generated-v80}"
 host_dir="${project_root}/build/ios-host-tools"
 build_dir="${DKR_IOS_BUILD_DIR:-${project_root}/build/dkr-runtime-ios}"
 
@@ -46,6 +46,29 @@ build_dir="${DKR_IOS_BUILD_DIR:-${project_root}/build/dkr-runtime-ios}"
 [[ -d "$generated_v77" && -d "$generated_v80" ]] || {
   echo "Generated CPU payloads are missing. Expected ${generated_v77} and ${generated_v80}." >&2
   exit 1
+}
+generated_v77="$(cd "$generated_v77" && pwd -P)"
+generated_v80="$(cd "$generated_v80" && pwd -P)"
+
+# A prepared bundle's kernels and owned engines must follow its own payloads.
+# Foreign or mixed payloads retain CMake's existing protection against mixing.
+prepared_dir="${project_root}/build/prepared"
+parent_v77="$(dirname "$generated_v77")"
+parent_v80="$(dirname "$generated_v80")"
+if [[ "$parent_v77" == "$parent_v80" && -f "${parent_v77}/prepared.json" ]]; then
+  if [[ "$(basename "$generated_v77")" == generated-v77 && "$(basename "$generated_v80")" == generated-v80 ]]; then
+    prepared_dir="$parent_v77"
+  fi
+fi
+
+code_policy() {
+  local parent
+  parent="$(dirname "$1")"
+  if [[ -f "${parent}/v$2.toml" ]]; then
+    echo "${parent}/v$2.toml"
+  else
+    echo "${parent}/dkr.us.v$2.toml"
+  fi
 }
 
 xcrun --sdk iphoneos --show-sdk-path >/dev/null || {
@@ -99,10 +122,11 @@ cmake -S "${project_root}/runtime-recomp" -B "${build_dir}" -G Ninja \
   -DDKR_RUNTIME_BUILD_SDL3_INPUT_HOST=OFF \
   -DDKRPORT_ROOT="${project_root}" \
   -DDKR_RELEASE_VERSION="${version}" \
+  -DDKR_PREPARED_DIR="${prepared_dir}" \
   -DDKR_GENERATED_SOURCE_V77="${generated_v77}" \
   -DDKR_GENERATED_SOURCE_V80="${generated_v80}" \
-  -DDKR_CODE_POLICY_V77="$(dirname "${generated_v77}")/dkr.us.v77.toml" \
-  -DDKR_CODE_POLICY_V80="$(dirname "${generated_v80}")/dkr.us.v80.toml" \
+  -DDKR_CODE_POLICY_V77="$(code_policy "${generated_v77}" 77)" \
+  -DDKR_CODE_POLICY_V80="$(code_policy "${generated_v80}" 80)" \
   -DDKR_HOST_FILE_TO_C="${file_to_c}" \
   -DDKR_HOST_SPIRV_CROSS_MSL="${spirv_cross_msl}"
 cmake --build "${build_dir}" --parallel "${jobs}" --target DKRPortGame

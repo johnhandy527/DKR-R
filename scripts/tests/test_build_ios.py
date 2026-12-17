@@ -1,0 +1,141 @@
+"""Check that the iOS entrypoint selects matching prepared build inputs."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+PREPARED_INPUTS = ROOT / "runtime-recomp/cmake/PreparedInputs.cmake"
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("cmake"), "POSIX and CMake required")
+class IOSBuildInputsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        (self.root / "scripts/lib").mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts/build-ios.sh", self.root / "scripts/build-ios.sh")
+        shutil.copy2(ROOT / "scripts/lib/apple-build.sh", self.root / "scripts/lib/apple-build.sh")
+        (self.root / "VERSION").write_text("1.0.18\n")
+        (self.root / "extern/sdl2/.git").mkdir(parents=True)
+        (self.root / "runtime-recomp").mkdir()
+        for name in ("xcrun", "codesign", "xcodebuild", "git", "ninja", "python3"):
+            self.executable(self.tools / name, "exit 0")
+        self.executable(self.tools / "uname", "echo Darwin")
+        self.trace = self.root / "cmake-args"
+        self.executable(
+            self.tools / "cmake",
+            'if [ "$1" = "-S" ] && [ "$2" = "$DKR_TEST_ROOT/runtime-recomp" ]; then\n'
+            '  printf "%s\\n" "$@" > "$DKR_TEST_TRACE"\n'
+            "fi\nexit 0",
+        )
+        for name in ("file_to_c", "spirv_cross_msl"):
+            self.executable(self.root / "build/ios-host-tools" / name, "exit 0")
+        self.env = os.environ.copy()
+        for name in ("DKR_IOS_V77_GENERATED_SOURCE", "DKR_IOS_V80_GENERATED_SOURCE", "DKR_IOS_BUILD_DIR"):
+            self.env.pop(name, None)
+        self.env.update(
+            PATH=f"{self.tools}{os.pathsep}{os.environ['PATH']}",
+            DKR_TEST_ROOT=str(self.root),
+            DKR_TEST_TRACE=str(self.trace),
+            DKR_MACOS_LOCK_ENTRY=str(self.root / "scripts/build-ios.sh"),
+            CMAKE_BUILD_PARALLEL_LEVEL="1",
+        )
+
+    @staticmethod
+    def executable(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def bundle(self, path):
+        for revision in (77, 80):
+            (path / f"generated-v{revision}").mkdir(parents=True)
+            (path / f"v{revision}.toml").write_text("# test policy\n")
+        (path / "prepared.json").write_text("{}\n")
+        return path
+
+    def invoke(self):
+        result = subprocess.run(
+            ["bash", str(self.root / "scripts/build-ios.sh")],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line[2:].split("=", 1) for line in self.trace.read_text().splitlines() if line.startswith("-D"))
+
+    def prepared_cache(self, definitions):
+        source = self.root / "cmake-probe"
+        source.mkdir(exist_ok=True)
+        (source / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(prepared_probe NONE)\n"
+            f'set(DKRPORT_ROOT "{self.root.as_posix()}")\nset(DKR_RUNTIME_BUILD_GENERATED ON)\n'
+            f'include("{PREPARED_INPUTS.as_posix()}")\n'
+        )
+        result = subprocess.run(
+            [
+                shutil.which("cmake"),
+                "-S",
+                str(source),
+                "-B",
+                str(self.root / "cmake-cache"),
+                *[f"-D{key}={value}" for key, value in definitions.items() if key.startswith("DKR_")],
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return (self.root / "cmake-cache/CMakeCache.txt").read_text()
+
+    def test_defaults_use_prepared_payloads_policies_and_matching_kernels(self):
+        bundle = self.bundle(self.root / "build/prepared")
+        for revision in (77, 80):
+            raw = self.root / f"build/generated/v{revision}"
+            (raw / "RecompiledFuncs").mkdir(parents=True)
+            (raw / f"dkr.us.v{revision}.toml").write_text("# raw policy\n")
+        args = self.invoke()
+        for revision in (77, 80):
+            self.assertEqual(args[f"DKR_GENERATED_SOURCE_V{revision}"], str(bundle / f"generated-v{revision}"))
+            self.assertEqual(args[f"DKR_CODE_POLICY_V{revision}"], str(bundle / f"v{revision}.toml"))
+        cache = self.prepared_cache(args)
+        self.assertIn(f"DKR_CAMERA_KERNEL_V77:PATH={bundle}/camera-kernel-v77", cache)
+        self.assertIn(f"DKR_EXPERIMENTAL_OWNED_GENERATED:PATH={bundle}/owned-v77", cache)
+
+    def test_external_prepared_bundle_keeps_its_own_inputs(self):
+        self.bundle(self.root / "build/prepared")
+        bundle = self.bundle(self.root / "build/alternate bundle")
+        for revision in (77, 80):
+            self.env[f"DKR_IOS_V{revision}_GENERATED_SOURCE"] = str(bundle / f"generated-v{revision}")
+        args = self.invoke()
+        self.assertEqual(args["DKR_PREPARED_DIR"], str(bundle))
+        cache = self.prepared_cache(args)
+        self.assertIn(f"DKR_CAMERA_KERNEL_V80:PATH={bundle}/camera-kernel-v80", cache)
+        self.assertIn(f"DKR_EXPERIMENTAL_OWNED_GENERATED:PATH={bundle}/owned-v77", cache)
+
+    def test_foreign_payloads_do_not_inherit_unrelated_prepared_kernels(self):
+        bundle = self.bundle(self.root / "build/prepared")
+        for revision in (77, 80):
+            parent = self.root / f"build/generated/v{revision}"
+            (parent / "RecompiledFuncs").mkdir(parents=True)
+            (parent / f"dkr.us.v{revision}.toml").write_text("# test policy\n")
+            self.env[f"DKR_IOS_V{revision}_GENERATED_SOURCE"] = str(parent / "RecompiledFuncs")
+        args = self.invoke()
+        self.assertEqual(args["DKR_PREPARED_DIR"], str(bundle))
+        self.assertEqual(args["DKR_CODE_POLICY_V77"], str(self.root / "build/generated/v77/dkr.us.v77.toml"))
+        cache = self.prepared_cache(args)
+        self.assertNotIn(f"{bundle}/camera-kernel-v77", cache)
+        self.assertNotIn(f"{bundle}/owned-v77", cache)
+
+
+if __name__ == "__main__":
+    unittest.main()
