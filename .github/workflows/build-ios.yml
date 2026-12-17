@@ -41,10 +41,37 @@ jobs:
             exit 1
           }
           mkdir -p "$RUNNER_TEMP/dkr-roms"
-          curl --fail --silent --location --proto '=https' --proto-redir '=https' \
-            --max-filesize 20000000 --output "$RUNNER_TEMP/dkr-roms/v77.input" --url "$ROM_V77_URL"
-          curl --fail --silent --location --proto '=https' --proto-redir '=https' \
-            --max-filesize 20000000 --output "$RUNNER_TEMP/dkr-roms/v80.input" --url "$ROM_V80_URL"
+          download_rom() {
+            local download_url
+            # Drive sharing links normally open an HTML viewer, not the file.
+            download_url="$(ROM_DOWNLOAD_URL="$1" python3 - <<'PY'
+          import os
+          import re
+          from urllib.parse import parse_qs, urlencode, urlsplit
+
+          url = os.environ['ROM_DOWNLOAD_URL']
+          parts = urlsplit(url)
+          if parts.scheme == 'https' and parts.hostname == 'drive.google.com':
+              match = re.fullmatch(r'/file/d/([A-Za-z0-9_-]+)(?:/view)?/?', parts.path)
+              query = parse_qs(parts.query)
+              file_id = ''
+              if match:
+                  file_id = match.group(1)
+              elif parts.path == '/open':
+                  file_id = query.get('id', [''])[0]
+              if re.fullmatch(r'[A-Za-z0-9_-]+', file_id):
+                  params = {'id': file_id, 'export': 'download', 'confirm': 't'}
+                  if query.get('resourcekey'):
+                      params['resourcekey'] = query['resourcekey'][0]
+                  url = 'https://drive.usercontent.google.com/download?' + urlencode(params)
+          print(url)
+          PY
+            )"
+            curl --fail --silent --location --proto '=https' --proto-redir '=https' \
+              --max-filesize 20000000 --output "$2" --url "$download_url"
+          }
+          download_rom "$ROM_V77_URL" "$RUNNER_TEMP/dkr-roms/v77.input"
+          download_rom "$ROM_V80_URL" "$RUNNER_TEMP/dkr-roms/v80.input"
           python3 - "$RUNNER_TEMP/dkr-roms" <<'PY'
           import base64
           from pathlib import Path
