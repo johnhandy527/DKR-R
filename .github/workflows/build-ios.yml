@@ -1,7 +1,7 @@
 name: iOS device compilation
 on:
   push:
-    branches: [main]
+    branches: [main, coderabbit/diddy-kong-racing-ipa-v1-0-18/9b5019b5]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -16,7 +16,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   package-ios:
-    if: github.event_name == 'workflow_dispatch' && inputs.build_ipa
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.build_ipa) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/coderabbit/diddy-kong-racing-ipa-v1-0-18/9b5019b5' &&
+       startsWith(github.event.head_commit.message, 'Build iOS IPA:'))
     runs-on: macos-15
     timeout-minutes: 360
     env:
