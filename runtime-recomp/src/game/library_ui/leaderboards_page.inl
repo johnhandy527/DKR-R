@@ -1128,7 +1128,7 @@ void DrawReplayTheatre() {
             ImGui::Dummy({27.F, 24.F});
             ImGui::SameLine();
             ImGui::TextUnformatted("Preparing replay...");
-            if (OlButton("Cancel", OlTone::Plain, 0.F, nullptr, 28.F))
+            if (OlButton("Return to launcher", OlTone::Plain, 0.F, nullptr, 36.F))
                 trial::theatre_exit();
         }
         ImGui::End();
@@ -1152,14 +1152,23 @@ void DrawReplayTheatre() {
     ImGui::SetNextWindowPos({view->WorkPos.x + view->WorkSize.x / 2.F, view->WorkPos.y + view->WorkSize.y - 14.F},
                             ImGuiCond_FirstUseEver, {0.5F, 1.F});
     ImGui::SetNextWindowSize({width, 0.F});
+    ImGui::SetNextWindowSizeConstraints({width, 0.F}, {width, std::max(1.F, view->WorkSize.y - 28.F)});
     ImGui::SetNextWindowBgAlpha(.86F);
     constexpr auto flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize;
-    if (ImGui::Begin(theatre_window, &g_theatre_controls, flags)) {
+#if defined(DKR_IOS) || defined(__ANDROID__)
+    // A touch-only device has no F8 key to reopen a dismissed control panel.
+    bool* open = nullptr;
+#else
+    bool* open = &g_theatre_controls;
+#endif
+    if (ImGui::Begin(theatre_window, open, flags)) {
         static std::optional<unsigned> drag_target;
         if (ImGui::IsWindowAppearing()) {
             drag_target.reset();
             ImGui::SetWindowFocus();
         }
+        if (OlButton("Return to launcher", OlTone::Plain, 0.F, nullptr, 40.F))
+            trial::theatre_exit();
         const auto time = RunClock(state.clock);
         const auto category =
             std::ranges::find(trial::kAdventureCategories, state.adventure, &trial::AdventureCategory::goal);
@@ -1283,9 +1292,6 @@ void DrawReplayTheatre() {
             trial::theatre_speed(speed::playback_speeds[chosen]);
         ImGui::SameLine();
         ImGui::Checkbox("Controller", &g_theatre_inputs);
-        ImGui::SameLine();
-        if (OlButton("Exit", OlTone::Plain, 0.F, nullptr, 32.F))
-            trial::theatre_exit();
     }
     ImGui::End();
     ImGui::PopStyleVar(2);

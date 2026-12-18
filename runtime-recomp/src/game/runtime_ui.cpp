@@ -9987,7 +9987,7 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
     DrawCrashReportingConsent();
     ApplyPaddockModalDim();
 #if defined(__ANDROID__) || defined(DKR_IOS)
-    dkr::runtime::mobile::draw_controls(show_overlay);
+    dkr::runtime::mobile::draw_controls(show_overlay || dkr::runtime::time_trial::watching());
     dkr::runtime::mobile::editor();
 #endif
     DrawPinnedAchievement();
@@ -10069,7 +10069,7 @@ bool dkr::runtime::ui::handle_runtime_event(SDL_Event* event) {
     }
 
 #if defined(__ANDROID__) || defined(DKR_IOS)
-    if (dkr::runtime::mobile::event(*event, !overlay_visible()))
+    if (dkr::runtime::mobile::event(*event, !overlay_visible() && !trial::watching()))
         return true;
 #endif
     if (CameraTuningVisible() && !g_online_code_keyboard_visible.load() && event->type == SDL_KEYDOWN &&

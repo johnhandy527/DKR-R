@@ -49,6 +49,20 @@ void finger(Uint32 type, float x, float y, Uint32 timestamp) {
     e.tfinger.timestamp = timestamp;
     assert(dkr::runtime::mobile::event(e, false));
 }
+bool replay_button_frame() {
+    auto& io = ImGui::GetIO();
+    io.DisplaySize = {1200, 800};
+    io.DeltaTime = 1.0F / 60;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos({0, 0});
+    ImGui::SetNextWindowSize({600, 400});
+    ImGui::Begin("Replay controls", nullptr, ImGuiWindowFlags_NoDecoration);
+    ImGui::SetCursorScreenPos({100, 100});
+    const bool pressed = ImGui::Button("Return to launcher", {220, 40});
+    ImGui::End();
+    ImGui::Render();
+    return pressed;
+}
 int gameplay_frame() {
     auto& io = ImGui::GetIO();
     io.DisplaySize = {852, 393}; // UIKit points, independently of Retina pixels.
@@ -108,6 +122,21 @@ int main() {
     assert(std::abs(io.MousePos.x - 200) < .01F);
     frame();
     assert(std::abs(io.MousePos.x - 200) < .01F);
+
+    // A replay touch reaches an ImGui button without pressing game controls.
+    clear();
+    replay_button_frame();
+    replay_button_frame();
+    finger(SDL_FINGERDOWN, .25F, .3F, 200);
+    replay_button_frame();
+    finger(SDL_FINGERUP, .25F, .3F, 220);
+    bool returned = false;
+    for (int i = 0; i < 4; ++i)
+        returned |= replay_button_frame();
+    assert(returned);
+    dkr::runtime::input::State replay_input{};
+    merge_input(replay_input, false);
+    assert(replay_input.buttons == 0 && replay_input.stick_x == 0 && replay_input.stick_y == 0);
 
     // iPhone landscape: notch + home-indicator safe areas are UIKit points.
     metric_scale = 1;
