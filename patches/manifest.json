@@ -782,6 +782,10 @@
       "sha256": "a1f2f7f8d5f3924e23516eca2c822c0333f5cdc3eb1e4d4ff306159e009ba01f"
     },
     {
+      "path": "patches/rt64/staged/0045-single-level-generated-mips.patch",
+      "sha256": "773334863666a3e6924d76fbc2bed2b3cc46cbb72731121263ed5fe6b1dc2e18"
+    },
+    {
       "path": "patches/rt64/staged/0009-batch-menu-texture-preloads.patch",
       "sha256": "4e4a812e12e7c35e5d9adc4025825bf0670c9df66432a449d21620024c28fb04"
     },

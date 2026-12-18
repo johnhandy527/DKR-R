@@ -1076,6 +1076,33 @@ if(DKR_RUNTIME_BUILD_RT64)
         src/render/rt64_texture_cache.cpp
         KEEP_INCLUDE_DIRECTORIES
     )
+    if(NOT DKR_EXPERIMENTAL_RENDER_QUALIFICATION AND NOT DKR_EXPERIMENTAL_RACE_TEST)
+        # Batched preloads use the single-level upload support from the
+        # render-stability header, including when rollback stages are absent.
+        dkr_stage_patch(
+            rt64
+            "${rt64_texture_chain}"
+            rt64-single-level-mips
+            "${DKRPORT_ROOT}/patches/rt64/staged/0045-single-level-generated-mips.patch"
+            HEADERS src/render/rt64_generated_mips.h
+        )
+        set(menu_texture_source
+            "${CMAKE_BINARY_DIR}/generated/rt64-batched-menu-preloads/src/render/rt64_texture_cache.cpp"
+        )
+        get_source_file_property(
+            menu_texture_includes
+            "${menu_texture_source}"
+            TARGET_DIRECTORY rt64
+            INCLUDE_DIRECTORIES
+        )
+        set_source_files_properties(
+            "${menu_texture_source}"
+            TARGET_DIRECTORY rt64
+            PROPERTIES
+                INCLUDE_DIRECTORIES
+                    "${CMAKE_BINARY_DIR}/generated/rt64-single-level-mips/src/render;${menu_texture_includes}"
+        )
+    endif()
     set(ready_waits_patch "${DKRPORT_ROOT}/patches/rt64/staged/0010-renderer-ready-waits.patch")
     set(workload_profile_patch "${DKRPORT_ROOT}/patches/rt64/staged/0013-profile-workload-render-passes.patch")
     if(NOT DKR_EXPERIMENTAL_RENDER_QUALIFICATION AND NOT DKR_EXPERIMENTAL_RACE_TEST)
@@ -2225,6 +2252,11 @@ foreach(config Debug Release RelWithDebInfo MinSizeRel)
 endforeach()
 
 if(BUILD_TESTING)
+    add_executable(DKRRasterShaderWarmupTests tests/raster_shader_warmup_tests.cpp)
+    target_include_directories(DKRRasterShaderWarmupTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
+    target_compile_features(DKRRasterShaderWarmupTests PRIVATE cxx_std_17)
+    add_test(NAME DKRRasterShaderWarmup COMMAND DKRRasterShaderWarmupTests)
+    set_tests_properties(DKRRasterShaderWarmup PROPERTIES LABELS "host")
     add_executable(DKRF3DDKRHleExecutionTests tests/f3ddkr_hle_execution_tests.cpp)
     target_compile_features(DKRF3DDKRHleExecutionTests PRIVATE cxx_std_20)
     target_include_directories(DKRF3DDKRHleExecutionTests PRIVATE src/game)
