@@ -766,12 +766,20 @@
       "sha256": "ace2ee11e92d5cd38f43cc27f84f7005bf8b95e0367b455c74af1c6dcbeb8ad5"
     },
     {
+      "path": "patches/rt64/staged/0044-profile-workload-no-rollback.patch",
+      "sha256": "62c509ade6e2303e6e549b1bfe70f8b76d7bbf5248648a47a633aeb9b1a4b7a3"
+    },
+    {
       "path": "patches/rt64/staged/0014-reuse-water-sample-support.patch",
       "sha256": "b1e4ca71e210e0805e98d739fc17ccf427d1372e33e6536881485ad735240e4c"
     },
     {
       "path": "patches/rt64/staged/0010-renderer-ready-waits.patch",
       "sha256": "9ffbc6970a62c90c4340a25266e169ebaf4997ea33224c301b0d2d20e53ff8dd"
+    },
+    {
+      "path": "patches/rt64/staged/0043-renderer-ready-waits-no-rollback.patch",
+      "sha256": "a1f2f7f8d5f3924e23516eca2c822c0333f5cdc3eb1e4d4ff306159e009ba01f"
     },
     {
       "path": "patches/rt64/staged/0009-batch-menu-texture-preloads.patch",

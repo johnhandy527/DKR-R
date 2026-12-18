@@ -1076,11 +1076,20 @@ if(DKR_RUNTIME_BUILD_RT64)
         src/render/rt64_texture_cache.cpp
         KEEP_INCLUDE_DIRECTORIES
     )
+    set(ready_waits_patch "${DKRPORT_ROOT}/patches/rt64/staged/0010-renderer-ready-waits.patch")
+    set(workload_profile_patch "${DKRPORT_ROOT}/patches/rt64/staged/0013-profile-workload-render-passes.patch")
+    if(NOT DKR_EXPERIMENTAL_RENDER_QUALIFICATION AND NOT DKR_EXPERIMENTAL_RACE_TEST)
+        # The regular renderer does not contain the rollback-only hooks.
+        set(ready_waits_patch "${DKRPORT_ROOT}/patches/rt64/staged/0043-renderer-ready-waits-no-rollback.patch")
+        if(NOT DKR_ENHANCED_WATER)
+            set(workload_profile_patch "${DKRPORT_ROOT}/patches/rt64/staged/0044-profile-workload-no-rollback.patch")
+        endif()
+    endif()
     dkr_stage_patch(
         rt64
         "${rt64_chain}"
         rt64-ready-waits
-        "${DKRPORT_ROOT}/patches/rt64/staged/0010-renderer-ready-waits.patch"
+        "${ready_waits_patch}"
         src/hle/rt64_present_queue.cpp
         src/hle/rt64_workload_queue.cpp
         KEEP_INCLUDE_DIRECTORIES
@@ -1105,7 +1114,7 @@ if(DKR_RUNTIME_BUILD_RT64)
         rt64
         "${CMAKE_BINARY_DIR}/generated/rt64-ready-waits"
         rt64-workload-pass-profile
-        "${DKRPORT_ROOT}/patches/rt64/staged/0013-profile-workload-render-passes.patch"
+        "${workload_profile_patch}"
         src/hle/rt64_workload_queue.cpp
         KEEP_INCLUDE_DIRECTORIES
     )
