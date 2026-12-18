@@ -11,4 +11,14 @@ constexpr bool launcher_surface_recovery(bool owned_failed, bool returned_owned,
     return owned_failed;
 #endif
 }
+// UIKit has no native software window framebuffer. SDL needs a texture
+// framebuffer there even if the launcher falls back to a software renderer.
+constexpr bool force_software_launcher_return(bool requested) {
+#if defined(DKR_IOS)
+    (void)requested;
+    return false;
+#else
+    return requested;
+#endif
+}
 } // namespace dkr::runtime

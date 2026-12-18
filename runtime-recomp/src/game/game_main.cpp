@@ -2255,10 +2255,10 @@ int DkrMain(int argc, char** argv) {
                     ? std::string("The previous online game did not finish safely. Review its error before joining.")
                     : std::string{});
             dkr::runtime::ui::reset_lifecycle_request();
-            const bool software_launcher_return =
+            const bool software_launcher_return = dkr::runtime::force_software_launcher_return(
                 return_from_time_trial || !startup_error.empty() ||
                 dkr::runtime::launcher_surface_recovery(owned_failed, return_from_owned,
-                                                        !mod_failure.empty() || !save_failure.empty());
+                                                        !mod_failure.empty() || !save_failure.empty()));
             dkr::session_content::end();
             const auto startup =
                 dkr::runtime::ui::run_startup_screen(static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window()),

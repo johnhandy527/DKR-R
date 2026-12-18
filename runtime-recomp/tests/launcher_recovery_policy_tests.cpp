@@ -14,5 +14,16 @@ int main() {
             return 1;
         }
     }
-    std::cout << "8 launcher surface recovery policy checks passed.\n";
+    for (bool requested : {false, true}) {
+#if defined(DKR_IOS)
+        const bool expected = false;
+#else
+        const bool expected = requested;
+#endif
+        if (dkr::runtime::force_software_launcher_return(requested) != expected) {
+            std::cerr << "Forced software launcher return mismatch: " << requested << '\n';
+            return 1;
+        }
+    }
+    std::cout << "10 launcher recovery policy checks passed.\n";
 }
