@@ -1,5 +1,58 @@
 # Release validation
 
+## v1.0.21 desktop hotfix
+
+The v1.0.20 Windows and Linux clients could disconnect at the end of the
+official lobby countdown on either supported US ROM. In isolated sessions
+the coordinator reported different starting game states when a Modern
+desktop with **Multiplayer music** on joined an Accurate or browser player.
+The fix keeps the official starting state independent of this setting.
+Verify that players reach the first confirmed frames with different local
+preferences. Also check a player-hosted session and a v1.0.20 client with
+the option off. A successful process exit alone does not establish a start.
+
+In isolated Linux tests, ten two- to four-player launches produced 195
+matching state samples and no mismatches. Two negative tests reproduced
+the refusal with an older Modern client still using Multiplayer music.
+
+Three paired first-join tests used 36 real character patches totalling
+44,445,147 bytes and a simulated 50 ms delay on each of 74 requests. Median
+Library download and verification time fell from 6.51 s to 2.42 s. Every
+file matched its expected digest. Repeat joins made no requests. These
+figures exclude game reconstruction and live internet conditions.
+
+The release targets Windows x64 and both Linux architectures. Steam Deck
+uses the Linux x86_64 payload. ARM64 checks run under QEMU. No physical
+ARM64 or Steam Deck test hardware was available.
+
+## v1.0.20 desktop release
+
+The release targets Windows x64 and Linux x86_64 and aarch64. Steam Deck
+uses a byte-identical copy of Linux x86_64. Verify the archive contents,
+mod workers, Linux dependencies and Rollback identifiers for each build.
+Check the signed updater against the final downloads and exercise upgrades
+from v1.0.19 in a separate profile before publishing.
+
+### Gameplay and content checks
+
+The following results come from private trials of the v1.0.20 gameplay code.
+They are separate from package verification and live service availability.
+
+| Area | Observed result | Limits |
+| --- | --- | --- |
+| Lobby start | 60 consecutive starts across three private rooms, with two to four racers. All 1,146 shared game state comparisons matched. | Public rooms were left alone. A separate Linux menu fault did not recur and its cause remains open. |
+| Recovery | Host and racer startup failures could return to the same player-hosted room and retry. | Recovery in live Official Lobbies remains unverified. |
+| Custom tracks | All ten available Library ZIPs passed local import and cache checks. Interrupted installs recovered in repeated trials. | The trials used a private catalogue. No physical power loss was induced. |
+| Legacy content | 62 character packages were checked against both US originals and both selection orders. | Single-edition patches still need the matching original. Other mod types need their own coverage. |
+| Custom arenas | Seven Windows/Linux sessions covered four battles and one egg challenge. All 1,177 common state comparisons matched. Two racers reached results and a rematch in Boiler Bay. | No custom banana map was available. Other endings, rematches and all egg objective transitions remain unverified. |
+| Cross-play | A private Chrome and Windows race reached completion through three simulated network disruptions. | Production service behaviour and live Discord invitations remain unverified. |
+| Platform coverage | Windows, Linux under WSL and a private browser build took part in testing. ARM64 CPU checks use QEMU. | No physical Deck controller or suspend test, native ARM64 GPU test or Mac wake test was available. |
+
+Per-racer status needs a host that supplies progress. Invite links require
+the matching site and optional launcher registration. The desktop packages
+do not deploy website or coordinator changes. Use Quick Join with a code
+when a link is unavailable.
+
 ## v1.0.19 desktop release
 
 The release checks cover the Windows x64 ZIP and Linux x86_64 and aarch64

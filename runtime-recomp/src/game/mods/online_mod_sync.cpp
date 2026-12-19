@@ -3,6 +3,7 @@
 #include "online_stability/transfer_window.hpp"
 #include "../diagnostics.hpp"
 #include "../cache_repair.hpp"
+#include "online_library_sync.hpp"
 #include "online_mod_sync.hpp"
 #include "online_mod_cache.hpp"
 #include "online_mod_runtime.hpp"
@@ -210,7 +211,7 @@ bool ModSync::watch_client(SyncSettings settings, RuntimePreparation prepare) {
                         // offer. Disconnecting again here erased both that offer and the
                         // original reason before the launcher could display either.
                         if (!link_.view().failed)
-                            link_.leave(error.what());
+                            link_.leave(library::departure_reason(error.what()));
                         auto failure = snapshot();
                         failure.phase = SyncPhase::Failed;
                         failure.error = error.what();
@@ -454,10 +455,13 @@ void ModSync::client_loop(const SyncSettings& settings, const RuntimePreparation
         return std::jthread([&, digest, total, phase](std::stop_token heartbeat_stop) {
             while (!heartbeat_stop.stop_requested() && !stop.stop_requested()) {
                 const auto current = snapshot();
+                // Library downloads precede the peer consent packet. Report
+                // only verified bytes here, without advancing the host phase.
+                const auto reviewed = static_cast<std::uint32_t>(std::min<std::uint64_t>(current.received, total));
                 Message status{Operation::Progress,
                                digest,
                                {},
-                               phase == ProgressPhase::Review ? 0 : total,
+                               phase == ProgressPhase::Review ? reviewed : total,
                                total,
                                {static_cast<std::uint8_t>(phase)}};
                 for (const auto c : current.stage.substr(0, 240))
@@ -630,6 +634,12 @@ void ModSync::client_loop(const SyncSettings& settings, const RuntimePreparation
                 return;
             }
             if (decision && *decision) {
+                {
+                    std::lock_guard lock(mutex_);
+                    state_.phase = SyncPhase::Downloading;
+                    state_.library_fetch = bool(settings.library);
+                    keep_requested = keep_offline_;
+                }
                 // Even an installed-library scan can outlast a provisional
                 // route's idle timeout on slow storage. Consent is still local;
                 // these authenticated status packets grant no asset access.
@@ -643,14 +653,25 @@ void ModSync::client_loop(const SyncSettings& settings, const RuntimePreparation
                 verified = cache_installed_payloads(download.manifest(), settings.online_root / "payloads",
                                                     settings.offline_legacy_root, stop, settings.offline_tracks_root,
                                                     settings.offline_code_root, settings.host_version);
+                if (settings.library &&
+                    library::needs_download(download.manifest(), settings.online_root, verified, stop)) {
+                    progress("Fetching missing verified releases from the Mod Library");
+                    settings.library(download.manifest(), settings.online_root / "payloads", verified, stop,
+                                     [&](std::uint64_t resolved, std::uint64_t transferred) {
+                                         std::lock_guard lock(mutex_);
+                                         state_.received = resolved;
+                                         state_.library_bytes = transferred;
+                                     });
+                    require_running(stop);
+                }
                 heartbeat.request_stop();
                 heartbeat.join();
                 download.consent();
                 payload_began = Clock::now();
-                progress("Downloading required host mods into the separate online cache");
+                progress("Checking the lobby's exact files in the separate online cache");
                 std::lock_guard lock(mutex_);
-                keep_requested = keep_offline_;
-                state_.phase = SyncPhase::Downloading;
+                if (settings.library)
+                    state_.received = state_.total;
             }
         }
         if ((download.phase() == TransferPhase::Payloads || download.phase() == TransferPhase::Preparing) &&
@@ -672,6 +693,8 @@ void ModSync::client_loop(const SyncSettings& settings, const RuntimePreparation
                 download.cached(found->digest, found->size);
                 continue;
             }
+            if (settings.library)
+                throw Error("Library file failed validation. Retry sync or install the exact release locally.");
             dkr::lobby_stability::verify_or_repair_download(settings.online_root, "partials", *found, stop);
             file = std::make_unique<PayloadFile>(settings.online_root / "partials" / found->digest, *found);
             if (file->size() == found->size) {

@@ -1,10 +1,13 @@
 #include "../src/game/cache_repair.hpp"
+#include "online_library_sync.hpp"
 #include "online_mod_transfer.hpp"
 #include "online_mod_cache.hpp"
 #include "legacy_character_artifact.hpp"
+#include "temporary_directory.hpp"
 #include <iostream>
 #include <algorithm>
 #include <chrono>
+#include <future>
 
 using namespace dkr::mods;
 using namespace dkr::mods::online;
@@ -303,10 +306,10 @@ int main() {
         check(!inbox.push(bad, request));
         inbox.clear();
         check(!inbox.bytes());
-        const auto cache = private_storage_path(
-            std::filesystem::current_path() /
-            ("online-cache-check-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())));
-        check(std::filesystem::create_directory(cache));
+        const TemporaryDirectory fixture("online-cache-check");
+        // macOS can put TMPDIR under the /var symlink. Resolve only the test
+        // root so the storage checks still see links created inside the cache.
+        const auto cache = private_storage_path(std::filesystem::canonical(fixture.path()));
         std::filesystem::create_directory(cache / "partials");
         std::filesystem::create_directory(cache / "payloads");
         // Cross multiple durable batches, then verify the actual published bytes.
@@ -323,6 +326,30 @@ int main() {
         }
         check(cached_payload(cache / "payloads", large_descriptor));
         const auto descriptor = manifest.payloads.front();
+        {
+            // Exercise both readers. A same-length corrupt hit on the helper
+            // must fail before publishing the missing file on the main lane.
+            const auto host_cache = cache / "frozen-host";
+            check(std::filesystem::create_directory(host_cache));
+            Bundle offered;
+            offered.manifest.payloads = {descriptor, large_descriptor};
+            offered.payloads.emplace(hash, std::make_shared<const Bytes>(payload));
+            offered.payloads.emplace(large_descriptor.digest, std::make_shared<const Bytes>(large_payload));
+            auto damaged = large_payload;
+            damaged.back() ^= 1;
+            write_new_file(host_cache / large_descriptor.digest, damaged);
+            rejects([&] { cache_bundle(offered, host_cache); });
+            check(!std::filesystem::exists(host_cache / hash));
+            check(read_file(host_cache / large_descriptor.digest, damaged.size()) == damaged);
+            check(std::filesystem::remove(host_cache / large_descriptor.digest));
+            std::stop_source stopped;
+            stopped.request_stop();
+            rejects([&] { cache_bundle(offered, host_cache, stopped.get_token()); });
+            check(std::filesystem::is_empty(host_cache));
+            cache_bundle(offered, host_cache);
+            cache_bundle(offered, host_cache);
+            check(cached_payload(host_cache, descriptor) && cached_payload(host_cache, large_descriptor));
+        }
         check(!cached_payload(cache / "payloads", descriptor));
         {
             PayloadFile partial(cache / "partials" / hash, descriptor);
@@ -368,6 +395,23 @@ int main() {
         check(!std::filesystem::exists(cache / "payloads" / corrupt_name));
         using dkr::lobby_stability::verify_or_repair_download;
         check(verify_or_repair_download(cache, "payloads", descriptor, {}));
+        {
+            // A cold online cache can become a full hit after the installed-mod
+            // scan. A partial hit must still find files after the first miss.
+            std::set<std::string> verified;
+            check(!library::needs_download(manifest, cache, verified, {}));
+            check(verified == std::set<std::string>{hash});
+            check(!library::needs_download(manifest, cache, verified, {}));
+            auto selection = manifest;
+            selection.payloads.insert(selection.payloads.begin(), invalid);
+            selection.payloads.push_back(large_descriptor);
+            verified.clear();
+            check(library::needs_download(selection, cache, verified, {}));
+            check(verified == std::set<std::string>{hash, large_descriptor.digest});
+            std::stop_source stop;
+            stop.request_stop();
+            rejects([&] { library::needs_download(selection, cache, verified, stop.get_token()); });
+        }
         check(!verify_or_repair_download(cache, "other-job", descriptor, {}));
         check(!verify_or_repair_download(cache, "partials", invalid, {}));
         check(!std::filesystem::exists(cache / "partials" / invalid.digest));
@@ -382,6 +426,65 @@ int main() {
         check(read_file(incomplete, 16) == Bytes({1, 2, 3}));
         std::stop_source cancelled;
         cancelled.request_stop();
+        {
+            using Lease = library::DownloadBudget::Lease;
+            using namespace std::chrono_literals;
+            library::DownloadBudget budget;
+            rejects([&] { Lease ignored(budget, MiB, cancelled.get_token()); });
+            const auto check_blocked = [&](std::uint64_t size) {
+                std::stop_source stop;
+                std::promise<void> started;
+                auto waiter = std::async(std::launch::async, [&] {
+                    started.set_value();
+                    Lease lease(budget, size, stop.get_token());
+                });
+                started.get_future().wait();
+                const auto result = waiter.wait_for(25ms);
+                stop.request_stop();
+                check(result == std::future_status::timeout);
+                rejects([&] { waiter.get(); });
+            };
+            {
+                Lease first(budget, 8 * MiB, {});
+                Lease second(budget, 8 * MiB, {});
+                Lease third(budget, 8 * MiB, {});
+                Lease fourth(budget, 8 * MiB, {});
+                check_blocked(1);
+            }
+            {
+                Lease large(budget, 64 * MiB, {});
+                check_blocked(MiB);
+            }
+            Lease next(budget, MiB, {});
+            check_blocked(32 * MiB);
+        }
+        {
+            Manifest selection;
+            selection.payloads = {descriptor, invalid, large_descriptor};
+            selection.content = {{Kind::Track, {}, "First", invalid.digest},
+                                 {Kind::TrackLab, {}, "Installed", large_descriptor.digest},
+                                 {Kind::Character, {}, "Second", hash},
+                                 {Kind::Character, {}, "Shared", hash}};
+            selection.code = {{"icons", "Icons", "1.0", invalid.digest}};
+            const std::vector<std::string> errors{"Mismatch", "Unavailable", ""};
+            library::check_results(selection, {"", "", ""}, {});
+            try {
+                library::check_results(selection, errors, {});
+                check(false);
+            } catch (const Error& e) {
+                check(e.what() ==
+                      std::string(library::FailureTitle) +
+                          "\n- First - Unavailable\n- Second - Mismatch\n- Shared - Mismatch\n- Icons - Unavailable");
+                check(library::departure_reason(e.what()) == "Mod Library sync failed.");
+                check(library::departure_reason("Other failure") == "Other failure");
+            }
+            try {
+                library::check_results(selection, errors, cancelled.get_token());
+                check(false);
+            } catch (const Error& e) {
+                check(std::string_view(e.what()) == "Mod Library sync cancelled.");
+            }
+        }
         rejects([&] { verify_or_repair_download(cache, "partials", invalid, cancelled.get_token()); });
         check(read_file(incomplete, 16) == Bytes({1, 2, 3}));
         auto traversal = invalid;
@@ -395,7 +498,6 @@ int main() {
         rejects([&] { verify_or_repair_download(cache, "partials", linked, {}); });
         check(cached_payload(cache / "payloads", descriptor));
 #endif
-        std::filesystem::remove_all(cache); // exclusively created test fixture
         std::cout << checks << " bounded consent/range/retry/cache/resume/independent-recipient checks passed.\n";
         return 0;
     } catch (const std::exception& error) {
