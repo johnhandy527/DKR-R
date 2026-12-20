@@ -1,6 +1,7 @@
 #pragma once
 #include "direct_session.hpp"
 #include "experimental_pump.hpp"
+#include "online_stability/start_progress.hpp"
 #include "rom_revision.hpp"
 #include "ultramodern/renderer_context.hpp"
 namespace dkr::mods::online {
@@ -16,6 +17,8 @@ struct RuntimeView {
     std::string status;
     bool initial_admission = false;
     std::uint8_t missing_owners = 0;
+    dkr::online_stability::StartProgress start{};
+    bool watching_minigame = false; // A racer without a seat in the running minigame (minigame_seats.hpp).
 };
 bool runtime_available(rom::Revision revision);
 std::string_view runtime_engine_identity(rom::Revision revision);

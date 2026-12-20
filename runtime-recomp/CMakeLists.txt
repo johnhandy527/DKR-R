@@ -12,6 +12,9 @@ endif()
 if(DKR_RELEASE_VERSION STREQUAL "")
     set(DKR_RELEASE_VERSION "development")
 endif()
+include(cmake/NetworkCompatibility.cmake)
+dkr_read_network_compatibility("${CMAKE_CURRENT_LIST_DIR}/../NETWORK_COMPATIBILITY")
+
 string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" DKR_RELEASE_VERSION_NUMERIC "${DKR_RELEASE_VERSION}")
 if(DKR_RELEASE_VERSION_NUMERIC STREQUAL "")
     set(DKR_RELEASE_VERSION_NUMERIC "1.0.4")
@@ -665,6 +668,16 @@ if(DKR_RUNTIME_BUILD_RT64)
         "${DKRPORT_ROOT}/patches/performance/vulkan-measurements.patch"
         src/contrib/plume/plume_vulkan.cpp
     )
+    if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND NOT DKR_ANDROID_RENDER_QUALIFICATION)
+        dkr_stage_patch(
+            plume
+            "${CMAKE_BINARY_DIR}/generated/performance-vulkan-measurements"
+            rt64-vulkan-software-device
+            "${DKRPORT_ROOT}/patches/rt64/staged/0017-select-vulkan-cpu-device.patch"
+            src/contrib/plume/plume_vulkan.cpp
+        )
+        target_include_directories(plume PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
+    endif()
     if(ANDROID)
         dkr_stage_patch(
             plume
@@ -995,6 +1008,7 @@ if(DKR_RUNTIME_BUILD_RT64)
     # rt64_workload_queue and rt64_present_queue, the only chain v1.0.11
     # shipped; without those stages the renderer keeps its earlier behaviour.
     set(rt64_chain "${CMAKE_BINARY_DIR}/generated/hle-command-guard")
+    set(rt64_texture_chain "${rt64_chain}")
     if(DKR_EXPERIMENTAL_RENDER_QUALIFICATION OR DKR_EXPERIMENTAL_RACE_TEST)
         # Same change as 0001 for the Apple chain, where enhanced water is off
         # and rt64_framebuffer_renderer.cpp has no WaterProjection.h include.
@@ -1014,6 +1028,7 @@ if(DKR_RUNTIME_BUILD_RT64)
             HEADERS src/render/rt64_generated_mips.h
             KEEP_INCLUDE_DIRECTORIES
         )
+        set(rt64_texture_chain "${CMAKE_BINARY_DIR}/generated/rt64-render-stability")
         dkr_stage_patch(
             rt64
             "${rt64_chain}"
@@ -1023,6 +1038,127 @@ if(DKR_RUNTIME_BUILD_RT64)
             KEEP_INCLUDE_DIRECTORIES
         )
     endif()
+    dkr_stage_patch(
+        rt64
+        "${rt64_texture_chain}"
+        rt64-software-framebuffer-upload
+        "${DKRPORT_ROOT}/patches/rt64/staged/0018-batch-software-framebuffer-uploads.patch"
+        src/hle/rt64_state.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${rt64_chain}"
+        rt64-software-framebuffer-counters
+        "${DKRPORT_ROOT}/patches/rt64/staged/0019-defer-software-framebuffer-counters.patch"
+        src/hle/rt64_framebuffer_manager.cpp
+        src/render/rt64_native_target.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${rt64_texture_chain}"
+        rt64-prepared-textures
+        "${DKRPORT_ROOT}/patches/rt64/staged/0007-prepare-texture-replacements.patch"
+        src/render/rt64_texture_cache.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/rt64-prepared-textures"
+        rt64-reused-texture-databases
+        "${DKRPORT_ROOT}/patches/rt64/staged/0008-reuse-texture-pack-databases.patch"
+        src/render/rt64_texture_cache.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/rt64-reused-texture-databases"
+        rt64-batched-menu-preloads
+        "${DKRPORT_ROOT}/patches/rt64/staged/0009-batch-menu-texture-preloads.patch"
+        src/render/rt64_texture_cache.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${rt64_chain}"
+        rt64-ready-waits
+        "${DKRPORT_ROOT}/patches/rt64/staged/0010-renderer-ready-waits.patch"
+        src/hle/rt64_present_queue.cpp
+        src/hle/rt64_workload_queue.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${rt64_chain}"
+        rt64-raster-compile-wakeups
+        "${DKRPORT_ROOT}/patches/rt64/staged/0011-raster-compile-wakeups.patch"
+        src/render/rt64_raster_shader_cache.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/rt64-raster-compile-wakeups"
+        rt64-raster-warmup
+        "${DKRPORT_ROOT}/patches/rt64/staged/0015-warm-common-raster-keys.patch"
+        src/render/rt64_raster_shader_cache.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/rt64-ready-waits"
+        rt64-workload-pass-profile
+        "${DKRPORT_ROOT}/patches/rt64/staged/0013-profile-workload-render-passes.patch"
+        src/hle/rt64_workload_queue.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/rt64-ready-waits"
+        rt64-present-trace
+        "${DKRPORT_ROOT}/patches/rt64/staged/0020-trace-presented-frame-source.patch"
+        src/hle/rt64_present_queue.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/rt64-workload-pass-profile"
+        rt64-workload-trace
+        "${DKRPORT_ROOT}/patches/rt64/staged/0021-trace-raster-workloads.patch"
+        src/hle/rt64_workload_queue.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    if(DKR_ENHANCED_WATER)
+        dkr_stage_patch(
+            rt64
+            "${rt64_chain}"
+            rt64-water-pipeline-keys
+            "${DKRPORT_ROOT}/patches/rt64/staged/0012-water-pipeline-keys.patch"
+            src/render/rt64_water_renderer.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+    endif()
+    if((DKR_EXPERIMENTAL_RENDER_QUALIFICATION OR DKR_EXPERIMENTAL_RACE_TEST) AND DKR_ENHANCED_WATER)
+        dkr_stage_patch(
+            rt64
+            "${CMAKE_BINARY_DIR}/generated/rt64-render-stability"
+            rt64-water-sample-support
+            "${DKRPORT_ROOT}/patches/rt64/staged/0014-reuse-water-sample-support.patch"
+            src/render/rt64_framebuffer_renderer.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+    endif()
+    # RT64 otherwise builds as C++17. These two translation units use
+    # atomic_ref to retain the queue layout shared with the rest of RT64.
+    set_property(
+        SOURCE
+            "${CMAKE_BINARY_DIR}/generated/rt64-present-trace/src/hle/rt64_present_queue.cpp"
+            "${CMAKE_BINARY_DIR}/generated/rt64-workload-trace/src/hle/rt64_workload_queue.cpp"
+            TARGET_DIRECTORY
+            rt64
+        APPEND
+        PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/std:c++20,-std=c++20>"
+    )
     dkr_stage_patch(
         rt64
         "${rt64_chain}"
@@ -1281,6 +1417,7 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
         src/game/startup_flow.cpp
         src/game/runtime_support.cpp
         src/game/runtime_telemetry.cpp
+        src/game/software_pacing.cpp
         src/game/startup_performance.cpp
         src/game/virtual_pak.cpp
         src/game/mod_store.cpp
@@ -1291,6 +1428,7 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
         src/game/texture_dump.cpp
         src/game/achievements.cpp
         src/game/achievement_catalogue.cpp
+        src/game/eight_humans/runtime.cpp
         src/game/party_runtime.cpp
         src/game/invite_handoff.cpp
         src/game/store_vehicle_adapter.cpp
@@ -1452,8 +1590,7 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
             DKR_LEGACY_QUALIFICATION=$<BOOL:${DKR_LEGACY_QUALIFICATION}>
             DKR_RUNTIME_HAS_SDL3_INPUT_HOST=$<BOOL:${DKR_RUNTIME_BUILD_SDL3_INPUT_HOST}>
             DKR_RELEASE_VERSION="${DKR_RELEASE_VERSION}"
-            # Peers see the configured release version, not the VERSION file's.
-            DKR_NETWORK_RELEASE_VERSION="${DKR_RELEASE_VERSION}"
+            DKR_NETWORK_RELEASE_VERSION="${DKR_NETWORK_RELEASE_VERSION}"
             DKR_PATCH_POLICY_SHA256="${DKR_PATCH_POLICY_SHA256}"
             NOMINMAX
     )
@@ -1647,6 +1784,11 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
         if(WIN32)
             set_target_properties(DKRPortGame PROPERTIES WIN32_EXECUTABLE TRUE)
             set_target_properties(DKRPortGame PROPERTIES OUTPUT_NAME "DKR-R-Runtime")
+            if(MSVC)
+                # Lavapipe's shader compiler can exceed the default 1 MiB
+                # thread stack. Increase the reserve and keep the default commit.
+                target_link_options(DKRPortGame PRIVATE /STACK:8388608)
+            endif()
             set_target_properties(
                 DKRPortGame
                 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/libexec/dkr-r"
@@ -3356,6 +3498,11 @@ if(BUILD_TESTING)
     target_include_directories(DKRCountdownTonePolicyTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
     add_test(NAME DKRCountdownTonePolicy COMMAND DKRCountdownTonePolicyTests)
 
+    add_executable(DKREightHumansPolicyTests tests/eight_humans_policy_tests.cpp)
+    target_compile_features(DKREightHumansPolicyTests PRIVATE cxx_std_20)
+    target_include_directories(DKREightHumansPolicyTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
+    add_test(NAME DKREightHumansPolicy COMMAND DKREightHumansPolicyTests)
+
     add_executable(DKRRendererSnapshotTests tests/renderer_snapshot_tests.cpp src/game/renderer_snapshot.cpp)
     target_include_directories(DKRRendererSnapshotTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
     add_test(NAME DKRRendererSnapshot COMMAND DKRRendererSnapshotTests)
@@ -3369,6 +3516,23 @@ if(BUILD_TESTING)
     add_test(NAME DKRInterpolationStatePolicy COMMAND DKRInterpolationStatePolicyTests)
 
     if(DKR_RUNTIME_BUILD_RT64)
+        add_executable(
+            DKRTheatreFramesTests
+            tests/theatre_frames_tests.cpp
+            "${DKR_RT64_SOURCE}/src/contrib/miniz/miniz.c"
+        )
+        target_include_directories(
+            DKRTheatreFramesTests
+            PRIVATE
+                src/game
+                "${DKR_RT64_SOURCE}/src/contrib"
+                "${DKR_MODERN_RUNTIME_SOURCE}/ultramodern/include"
+                "${DKR_MODERN_RUNTIME_SOURCE}/thirdparty"
+        )
+        if(WIN32)
+            target_compile_definitions(DKRTheatreFramesTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_test(NAME DKRTheatreFrames COMMAND DKRTheatreFramesTests)
         add_executable(
             DKRCustomTracksTests
             tests/custom_tracks_tests.cpp
@@ -3575,6 +3739,10 @@ if(BUILD_TESTING)
     add_executable(DKRSchedulerEventPolicyTests tests/scheduler_event_policy_tests.cpp)
     target_include_directories(DKRSchedulerEventPolicyTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
     add_test(NAME DKRSchedulerEventPolicy COMMAND DKRSchedulerEventPolicyTests)
+
+    add_executable(DKRControllerFaceEtiquetteTests tests/controller_face_etiquette_tests.cpp)
+    target_include_directories(DKRControllerFaceEtiquetteTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
+    add_test(NAME DKRControllerFaceEtiquette COMMAND DKRControllerFaceEtiquetteTests)
 
     add_executable(DKRControllerAssignmentPolicyTests tests/controller_assignment_policy_tests.cpp)
     target_include_directories(DKRControllerAssignmentPolicyTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")

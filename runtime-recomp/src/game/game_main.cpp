@@ -1,4 +1,5 @@
 #include "session_content/policy.hpp"
+#include "library_ui/online_invite.hpp"
 #include "crash_reports/reporting.hpp"
 #include "crash_reports/native_context.hpp"
 #include "online_stability/process_services.hpp"
@@ -9,6 +10,7 @@
 #include "rollback_policy.hpp"
 #include "invite_handoff.hpp"
 #include "party_link.hpp"
+#include "online_presentation/test_receive_delay.hpp"
 #include "custom_records.hpp"
 #include "shared_saves.hpp"
 #include "game_registration.hpp"
@@ -22,6 +24,8 @@
 #include "updates/update_service.hpp"
 #include "updates/update_process.hpp"
 #include "runtime_netplay.hpp"
+#include "eight_humans/runtime.hpp"
+#include "software_pacing.hpp"
 #include "rollback_check.hpp"
 #include "runtime_support.hpp"
 #include "runtime_log_archive.hpp"
@@ -37,7 +41,11 @@
 #include "mods/online_mod_runtime.hpp"
 #include "host_task_lifetime.hpp"
 #include "crash_reports/signal_safe_text.hpp"
+#if !defined(__ANDROID__) && !defined(__APPLE__)
+#include "android_pipeline_cache.hpp"
+#endif
 #include "launcher_recovery_policy.hpp"
+#include "performance_trace.hpp"
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
 #include "replay_probe_capture.hpp"
 #include "netplay/check_names.hpp"
@@ -134,6 +142,12 @@ namespace {
 std::atomic_flag g_crash_filter_active = ATOMIC_FLAG_INIT;
 std::filesystem::path g_crash_directory;
 #endif
+
+bool CommitProfiledSave(const std::filesystem::path& path, const std::vector<char>& bytes) {
+    using namespace dkr::runtime::performance_trace;
+    const Scope commit_cost(Region::LocalSaveCommit, bytes.size());
+    return dkr::runtime::saves::commit_runtime_save(path, bytes);
+}
 
 bool ConfigurePersistentRuntimeLog(const std::filesystem::path& config_directory) {
     if (!dkr::runtime::support::diagnostic_logging_enabled()) {
@@ -454,11 +468,15 @@ struct LaunchOptions {
     std::filesystem::path rom_path;
     std::filesystem::path config_directory;
     unsigned timeout_seconds = 0;
+    bool online_host = false;
+    std::string online_join;
     dkr::runtime::time_trial::Mode time_trial = dkr::runtime::time_trial::Mode::None;
     std::filesystem::path replay_path;
     std::filesystem::path ghost_replay;
     std::filesystem::path ghost_export;
     bool legacy_adventure_scenery = false;
+    // Developer prototype, off by default (eight_humans/policy.hpp).
+    dkr::runtime::eight_humans::Mode eight_humans = dkr::runtime::eight_humans::Mode::Off;
     std::string time_trial_track;
     std::filesystem::path time_trial_map;
     dkr::runtime::time_trial::Adventure adventure = dkr::runtime::time_trial::Adventure::None;
@@ -517,14 +535,24 @@ bool ParseLaunchOptions(int argc, char** argv, LaunchOptions& options, std::stri
             const char* value = require_value("--self-test-owned-players");
             if (!value)
                 return false;
-            if (value[0] < '2' || value[0] > '4' || value[1]) {
-                error = "Owned check requires 2, 3 or 4 players.";
+            if (value[0] < '2' || value[0] > '8' || value[1]) {
+                error = "Owned check requires 2 to 8 players.";
                 return false;
             }
             options.owned_check_players = unsigned(value[0] - '0');
 #endif
         } else if (argument == "--verify-adventure-legacy-scenery") {
             options.legacy_adventure_scenery = true;
+        } else if (argument == "--experimental-eight-humans") {
+            const char* value = require_value("--experimental-eight-humans");
+            if (!value)
+                return false;
+            const auto mode = dkr::runtime::eight_humans::parse_mode(value);
+            if (!mode) {
+                error = "--experimental-eight-humans requires off, scripted or all.";
+                return false;
+            }
+            options.eight_humans = *mode;
         } else if (argument == "--adventure-category") {
             const char* value = require_value("--adventure-category");
             if (!value)
@@ -611,6 +639,24 @@ bool ParseLaunchOptions(int argc, char** argv, LaunchOptions& options, std::stri
                 error = "--timeout requires a non-negative whole number.";
                 return false;
             }
+        } else if (argument == "--online-invite") {
+            if (argc != 3 || index != 1 || (options.online_join = dkr::library_ui::invites::parse(argv[2])).empty()) {
+                error = "Invalid or expired invitation. Ask for a new link.";
+                return false;
+            }
+            ++index;
+        } else if (argument == "--online-host") {
+            options.online_host = true;
+        } else if (argument == "--online-join") {
+            const char* value = require_value("--online-join");
+            if (value == nullptr) {
+                return false;
+            }
+            if (!options.online_join.empty() || options.online_host || std::string_view(value).size() != 5) {
+                error = "Supply one five-character Quick Join code.";
+                return false;
+            }
+            options.online_join = value;
         } else if (argument.starts_with("--")) {
             error = "Unknown DKR-R option: " + std::string(argument);
             return false;
@@ -964,7 +1010,11 @@ int DkrMain(int argc, char** argv) {
     // remain subject to the no-link policy; ordinary Android storage aliases
     // and portable roots must not accidentally select another profile later.
     const std::filesystem::path config_directory = std::filesystem::weakly_canonical(launch.config_directory);
+    if (argc == 3 && std::string_view(argv[1]) == "--online-invite" &&
+        dkr::library_ui::invites::forward(config_directory, argv[2]))
+        return 0;
     const unsigned timeout_seconds = launch.timeout_seconds;
+    dkr::runtime::eight_humans::configure(launch.eight_humans);
     namespace time_trial = dkr::runtime::time_trial;
     if (launch.adventure != time_trial::Adventure::None && launch.time_trial != time_trial::Mode::Record) {
         std::fprintf(stderr, "[adventure] --adventure-category requires --record-time-trial.\n");
@@ -1010,10 +1060,10 @@ int DkrMain(int argc, char** argv) {
     }
     if (owned_check && (rollback_bootstrap || rom_path.empty() || !config_directory.is_absolute() ||
                         std::filesystem::exists(config_directory) || !launch.owned_check_invite.is_absolute() ||
-                        timeout_seconds < 20 || timeout_seconds > 180)) {
+                        timeout_seconds < 20 || timeout_seconds > 600)) {
         std::fprintf(
             stderr,
-            "[rollback][check] Requires a ROM, NEW absolute profile, absolute invitation file, and a 20-180 second timeout.\n");
+            "[rollback][check] Requires a ROM, NEW absolute profile, absolute invitation file, and a 20-600 second timeout.\n");
         return 2;
     }
     if (rollback_bootstrap) {
@@ -1029,6 +1079,13 @@ int DkrMain(int argc, char** argv) {
     }
 #endif
     std::filesystem::create_directories(config_directory);
+#if !defined(__ANDROID__) && !defined(__APPLE__)
+    // Give normal runtimes a private cache root. The early graphics probe
+    // returns before this point and does not read or write player cache files.
+    if (const char* setting = std::getenv("DKR_VULKAN_PIPELINE_CACHE"); !setting || std::string_view(setting) != "0") {
+        dkr::runtime::android_pipeline_cache::directory = config_directory / "pipeline-cache" / "desktop-v1";
+    }
+#endif
     {
         dkr::runtime::startup_performance::ScopedPhase phase("support-configure");
         dkr::runtime::support::configure(config_directory);
@@ -1137,6 +1194,13 @@ int DkrMain(int argc, char** argv) {
         dkr::runtime::startup_performance::ScopedPhase phase("ui-configure");
         dkr::runtime::ui::configure(config_directory);
     }
+    if (launch.online_host || !launch.online_join.empty()) {
+        // Launcher only: the same CREATE LOBBY / REQUEST TO JOIN a player would press.
+        if (!launch.rom_path.empty() || (launch.online_host && !launch.online_join.empty()) ||
+            !dkr::runtime::ui::queue_online_launch(launch.online_host, launch.online_join))
+            std::fprintf(stderr, "[online][launch] ignored: use --online-host or --online-join <code> "
+                                 "(a valid five-character Quick Join code), without a ROM\n");
+    }
     if (launch.legacy_adventure_scenery) {
         // Early v7 recordings didn't identify the guest scenery settings. Reproduce the
         // extended scenery profile in the isolated verifier without changing its video mode.
@@ -1179,6 +1243,10 @@ int DkrMain(int argc, char** argv) {
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
     if (owned_check) {
         auto& online = dkr::runtime::netplay::session();
+        // A host without mods can open its signalling socket during configuration.
+        const auto* local_signal = std::getenv("DKR_OWNED_CHECK_LOCAL_SIGNAL");
+        if (local_signal && std::string_view(local_signal) == "1")
+            dkr::online_presentation::test_receive_delay::loopback_signaling.store(true);
         if (!dkr::runtime::ui::configure_owned_online_check(rom_identity, rom_path, launch.owned_check_host,
                                                             launch.owned_check_players, rom_error)) {
             std::fprintf(stderr, "[rollback][check] %s\n", rom_error.c_str());
@@ -1220,8 +1288,13 @@ int DkrMain(int argc, char** argv) {
         const auto chat_started = std::chrono::steady_clock::now();
         std::optional<std::chrono::steady_clock::time_point> chat_release;
         auto report_at = std::chrono::steady_clock::now();
+        // Isolated regression check for a party authority without a controller.
+        const auto* observe = std::getenv("DKR_OWNED_CHECK_OBSERVER_HOST");
+        const bool observer_host = launch.owned_check_host && observe && std::string_view(observe) == "1";
         const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(handover_check.enabled() ? 180 : 60);
+            std::chrono::steady_clock::now() + std::chrono::seconds(std::getenv("DKR_OWNED_CHECK_CHARACTERS_DIR") ? 600
+                                                                    : handover_check.enabled() || observer_host   ? 180
+                                                                                                                  : 60);
         while (std::chrono::steady_clock::now() < deadline && !accepted) {
             dkr::runtime::vehicles::lighting::pump_owned_check();
             dkr::runtime::platform::pump_window_events(nullptr);
@@ -1243,6 +1316,20 @@ int DkrMain(int argc, char** argv) {
             }
             if (launch.owned_check_host && !invitation_written &&
                 dkr::runtime::netplay::valid_quick_join_code(state.invite)) {
+                if (observer_host) {
+                    namespace watch = dkr::runtime::spectators;
+                    const auto host = watch::party_link_view(&online);
+                    if (!host.enabled || !host.host ||
+                        !watch::party_waiting_role(&online, host.local, false, rom_error)) {
+                        if (rom_error.empty())
+                            rom_error = "A non-racing authority requires a Rollback party.";
+                        break;
+                    }
+                    auto hub = watch::party_link(&online);
+                    std::scoped_lock lock(hub->mutex);
+                    hub->host_routes_only = true;
+                    std::fprintf(stderr, "[party][qualification] host-controller=none routing=host-only\n");
+                }
                 std::ofstream file(launch.owned_check_invite, std::ios::trunc);
                 file << state.invite;
                 file.close();
@@ -1298,7 +1385,8 @@ int DkrMain(int argc, char** argv) {
                     if (!online.approve_join(pending.request_id, rom_error))
                         break;
             // Roster/save admission can clear Ready after the first call.
-            ready = state.local_slot < state.room.players.size() && state.room.players[state.local_slot].ready;
+            ready = observer_host ||
+                    (state.local_slot < state.room.players.size() && state.room.players[state.local_slot].ready);
             if (!ready && (state.state == dkr::runtime::netplay::ConnectionState::Hosting ||
                            state.state == dkr::runtime::netplay::ConnectionState::Lobby)) {
                 ready = online.set_ready(true, rom_error);
@@ -1575,6 +1663,7 @@ int DkrMain(int argc, char** argv) {
         dkr::runtime::magic_codes::begin_game_session(time_trial::active() ? std::optional<std::uint32_t>{0}
                                                                            : online_magic_codes);
         dkr::runtime::netplay::reset_runtime_state();
+        dkr::runtime::software_pacing::reset();
         dkr::runtime::rev_a_asset_mutex::reset_statistics();
         dkr::runtime::legacy::begin_session(nullptr);
         dkr::runtime::soundtrack::end_session();
@@ -1673,8 +1762,7 @@ int DkrMain(int argc, char** argv) {
                 if (!dkr::runtime::saves::prepare_time_trial_save_context(rom_error, seed))
                     throw dkr::mods::Error(rom_error);
                 ultramodern::set_save_storage_callbacks({dkr::runtime::saves::runtime_save_path,
-                                                         dkr::runtime::saves::load_runtime_save,
-                                                         dkr::runtime::saves::commit_runtime_save});
+                                                         dkr::runtime::saves::load_runtime_save, CommitProfiledSave});
                 dkr::runtime::pak::begin_session_directory({});
                 if (!dkr::runtime::saves::records::begin_memory({}, rom_error))
                     throw dkr::mods::Error(rom_error);
@@ -1731,8 +1819,7 @@ int DkrMain(int argc, char** argv) {
                                  dkr::runtime::saves::shared::describe(path).c_str());
                 }
                 ultramodern::set_save_storage_callbacks({dkr::runtime::saves::runtime_save_path,
-                                                         dkr::runtime::saves::load_runtime_save,
-                                                         dkr::runtime::saves::commit_runtime_save});
+                                                         dkr::runtime::saves::load_runtime_save, CommitProfiledSave});
                 dkr::runtime::pak::begin_session_directory(dkr::runtime::saves::runtime_pak_directory());
                 const auto records_directory = online_save.active
                                                    ? dkr::runtime::saves::runtime_save_path().parent_path()
@@ -1885,6 +1972,13 @@ int DkrMain(int argc, char** argv) {
             dkr::lobby_stability::begin_bootstrap(owned_descriptor->match_id);
             local_bootstrap_session = std::make_unique<dkr::runtime::netplay::DirectSession>();
             dkr::runtime::netplay::bind_external_session(local_bootstrap_session.get());
+            // This short session parks before INTRO, before any display list.
+            // Run the real VI clock and start_game on its first safe update
+            // without creating and immediately tearing down a second graphics
+            // device and texture workers. The owned renderer starts only after
+            // quiescence. Keep the ordinary renderer on all other launches.
+            session_configuration.renderer_callbacks.create_render_context = dkr::runtime::CreateDiagnosticRenderer;
+            std::fprintf(stderr, "[lobby-start][bootstrap] presentation=deferred-until-handoff\n");
             // Local construction has neutral virtual controls. It may neither
             // accept network inputs nor write the user's single-player save.
             session_configuration.input_callbacks.poll_input = +[]() {};
@@ -1948,8 +2042,22 @@ int DkrMain(int argc, char** argv) {
 #endif
         auto next_task_check = runtime_started_at;
         unsigned task_stalls_reported = 0;
+#if defined(DKR_EXPERIMENTAL_RACE_TEST)
+        auto next_bootstrap_check = runtime_started_at + std::chrono::seconds(5);
+#endif
         while (!runtime_finished.load(std::memory_order_acquire)) {
             const auto task_check_now = std::chrono::steady_clock::now();
+#if defined(DKR_EXPERIMENTAL_RACE_TEST)
+            if (owned_launch && task_check_now >= next_bootstrap_check) {
+                next_bootstrap_check = task_check_now + std::chrono::seconds(15);
+                std::fprintf(stderr, "[lobby-start][bootstrap] match=%llu waiting=%s elapsed-ms=%lld\n",
+                             static_cast<unsigned long long>(owned_descriptor->match_id),
+                             dkr_experimental_bootstrap_stage(),
+                             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                        task_check_now - runtime_started_at)
+                                                        .count()));
+            }
+#endif
             if (task_check_now >= next_task_check && task_stalls_reported < 8) {
                 next_task_check = task_check_now + std::chrono::milliseconds(250);
                 dkr::runtime::host_tasks::Task stalled;

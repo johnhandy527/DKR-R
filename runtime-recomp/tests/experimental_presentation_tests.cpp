@@ -1,7 +1,12 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "netplay/experimental_presentation.hpp"
+#include "netplay/runtime_state.hpp"
 #include "netplay/experimental_checkpoint_hash.hpp"
 #include "netplay/experimental_present_gate.hpp"
 #include "netplay/experimental_performance.hpp"
+#include "online_stability/written_image.hpp"
 #include "renderer_snapshot.hpp"
 #include <cassert>
 #include <cstring>
@@ -13,6 +18,22 @@ int main() {
     // Compile with the ownership suite; execution is left to qualification.
     // Profiling admission cannot turn stable queue work into an owned frame.
     namespace perf = dkr::runtime::netplay::experimental::performance;
+    // The final byte is reserved for the terminator. A truncated trial
+    // must not be counted as a complete line or disturb the previous ones.
+    {
+        perf::ReportBatch batch;
+        assert(batch.append("frame=%d\n", 17));
+        assert(batch.append("counter=%u\n", 12u));
+        const auto prefix = batch.used;
+        assert(prefix == sizeof("frame=17\ncounter=12\n") - 1);
+        assert(!batch.append("%*d", int(sizeof(batch.bytes) - prefix), 7));
+        assert(batch.used == prefix);
+        assert(!std::memcmp(batch.bytes, "frame=17\ncounter=12\n", prefix));
+        assert(batch.append("%*d", int(sizeof(batch.bytes) - prefix - 1), 7));
+        assert(batch.used == sizeof(batch.bytes) - 1);
+        assert(!batch.append("%s", "x"));
+        assert(batch.bytes[batch.used - 1] == '7');
+    }
     perf::set_enabled(false);
     const auto samples = perf::counters[unsigned(perf::Stage::Metadata)].count.load();
     perf::record(perf::Stage::Metadata, 1234);
@@ -40,7 +61,112 @@ int main() {
     const std::uint32_t end[4] = {0xE9000000U, 0, 0xB8000000U, 0};
     std::memcpy(ram.data() + 0x1010, end, sizeof(end));
     RenderDescriptor descriptor{0, 0x80001000U, 0x80001020U, 0x80100000U, 0x80200000U};
+    // Decode can write into its private RAM. Check both the renderer and
+    // producer changes against a fresh full copy, including skipped frames,
+    // repeat decoding of an immutable lease and source replacement.
+    {
+        auto game = dkr::runtime::netplay::make_owned_ram(ram.size());
+        std::memcpy(game->memory().data(), ram.data(), ram.size());
+        PresentationMailbox images;
+        assert(images.begin_epoch(1));
+        auto desc = descriptor;
+        for (unsigned n = 0; n < 24; ++n) {
+            if (n == 13) {
+                game = dkr::runtime::netplay::make_owned_ram(ram.size());
+                std::memcpy(game->memory().data(), ram.data(), ram.size());
+            }
+            auto source = game->memory();
+            source[0x9000 + n * 8192] = static_cast<std::uint8_t>(n + 1);
+            desc.frame = n;
+            assert(images.publish(1, desc, source, {}, {}, game.get()));
+            if (n % 3 == 1)
+                continue;
+            auto lease = images.take();
+            assert(lease);
+            assert(!std::memcmp(lease->bytes().data(), source.data(), ram.size()));
+            source[0x5000] = static_cast<std::uint8_t>(n + 1);
+            for (int pass = 0; pass < 2; ++pass) {
+                auto copy = DecodeWorkspace::create(lease);
+                assert(copy);
+                auto writable = copy->bytes();
+                assert(writable.size() == ram.size());
+                assert(!std::memcmp(writable.data(), lease->bytes().data(), ram.size()));
+                writable[0x5000] ^= 127;
+                writable[0x7fff] ^= 31;
+                writable.back() ^= 63;
+            }
+        }
+    }
+    // The own-view picture is composed in a private buffer whose writer reports
+    // its page writes (written_image.hpp). Published and decoded copies must
+    // equal a whole copy: over skipped frames, a decoder that writes, a frame
+    // from another source in between, an unknown write and a new buffer.
+    {
+        constexpr std::size_t page = 4096;
+        auto game = dkr::runtime::netplay::make_owned_ram(ram.size());
+        std::memcpy(game->memory().data(), ram.data(), ram.size());
+        std::vector<std::uint8_t> composed(ram), replacement;
+        dkr::online_stability::WrittenImage image;
+        assert(!image.tracked() && !image.attach({composed.data(), composed.size()}, page) && image.tracked());
+        assert(image.attach({composed.data(), composed.size()}, page));
+        PresentationMailbox images;
+        assert(images.begin_epoch(1));
+        auto desc = descriptor;
+        for (unsigned n = 0; n < 40; ++n) {
+            desc.frame = n;
+            if (n % 7 == 5) { // A frame without the own view, from the game's RAM.
+                auto source = game->memory();
+                source[0xA000 + n * page] = static_cast<std::uint8_t>(n + 1);
+                assert(images.publish(1, desc, source, {}, {}, game.get()));
+                auto lease = images.take();
+                assert(lease && !std::memcmp(lease->bytes().data(), source.data(), ram.size()));
+                auto copy = DecodeWorkspace::create(lease);
+                assert(copy && !std::memcmp(copy->bytes().data(), source.data(), ram.size()));
+                continue;
+            }
+            if (n == 23) { // The buffer is replaced: everything counts as written.
+                replacement = composed;
+                replacement[0x700000] ^= 0x5A;
+                composed.swap(replacement);
+                assert(!image.attach({composed.data(), composed.size()}, page));
+            } else
+                assert(image.attach({composed.data(), composed.size()}, page));
+            for (const std::size_t at : {std::size_t(0x9000 + n * 8192), std::size_t(0x40FFF), composed.size() - 1}) {
+                composed[at] = static_cast<std::uint8_t>(composed[at] + n + 1);
+                image.wrote(at / page);
+            }
+            if (n == 31) { // A write nobody listed.
+                composed[0x123456] ^= 0xFF;
+                image.wrote_all();
+            }
+            assert(images.publish(1, desc, composed, {}, {}, &image));
+            if (n % 3 == 1)
+                continue;
+            auto lease = images.take();
+            assert(lease);
+            assert(!std::memcmp(lease->bytes().data(), composed.data(), composed.size()));
+            for (int pass = 0; pass < 2; ++pass) {
+                auto copy = DecodeWorkspace::create(lease);
+                assert(copy);
+                auto writable = copy->bytes();
+                assert(writable.size() == composed.size());
+                assert(!std::memcmp(writable.data(), composed.data(), composed.size()));
+                writable[0x5000] ^= 127;
+                writable[0x40FFF] ^= 31;
+                writable.back() ^= 63;
+            }
+        }
+    }
     PresentationMailbox box, foreign;
+    PresentationMailbox authority;
+    assert(authority.validate_without_display() && authority.begin_epoch(3));
+    assert(!authority.validate_without_display());
+    assert(!authority.publish(2, descriptor, ram));
+    assert(authority.publish(3, descriptor, ram));
+    assert(!authority.publish(3, descriptor, ram));
+    assert(!authority.take() && authority.quiescent());
+    assert(authority.buffer_statistics().image_allocations == 0);
+    assert(authority.begin_epoch(4) && authority.publish(4, descriptor, ram));
     assert(!box.publish(1, descriptor, ram) && !box.take() && box.quiescent());
     assert(!box.begin_epoch(0) && box.begin_epoch(3) && !box.begin_epoch(3));
     assert(box.publish(3, descriptor, ram) && !box.quiescent());

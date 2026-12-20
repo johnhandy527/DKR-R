@@ -20,6 +20,7 @@ SPEC.loader.exec_module(gen_guest_symbols)
 GOLDEN = {
     "behaviour_site_symbols.hpp": "0e201b44",
     "revision_symbols.hpp": "48a4d348",
+    "eight_humans_symbols.hpp": "74db36b7",
     "enhancements_symbols.hpp": "99c824ec",
     "hud_layout_code_symbols.hpp": "9edfa0b2",
     "hud_layout_symbols.hpp": "fa371568",
@@ -39,6 +40,7 @@ GOLDEN = {
     "magic_codes_menu_symbols.hpp": "1d8c0283",
     "autopilot_symbols.hpp": "087c8295",
     "time_trial_symbols.hpp": "299d54ed",
+    "software_pacing_symbols.hpp": "766f6b4b",
     "polish_symbols.hpp": "4eac568d",
     "render_heap_addresses.hpp": "0cbe828b",
     # v1.0.15 added the light intensity, inverse view and viewport layout symbols.

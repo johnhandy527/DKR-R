@@ -31,7 +31,7 @@ bool party_waiting_role(const void* s, MemberId id, bool racer, std::string& e) 
     }
     std::optional<std::uint8_t> port;
     if (racer) {
-        for (unsigned p = 0; p < std::min(4U, h->maximum_racers); ++p)
+        for (unsigned p = 0; p < std::min(RacingPorts, h->maximum_racers); ++p)
             if (!h->party.snapshot().controls[p].member) {
                 port = std::uint8_t(p);
                 break;
@@ -134,6 +134,8 @@ bool PartyLink::participant(MemberId id) const {
     return m && m->connected && (m->host || m->role == Role::Racer);
 }
 void PartyLink::reset_connection() {
+    host_routes_only = false;
+    coordinator = false;
     links.reset();
     queue_age.reset();
     for (auto& p : peers)
@@ -221,6 +223,12 @@ bool PartyLink::enqueue(LinkOutgoing p) {
     }
     outgoing_bytes += p.bytes.size();
     q.push_back(std::move(p));
+    // Wake the transport on the first packet in a lane. Avoid calling back
+    // into DirectSession while holding the party lock.
+    if (q.size() == 1) {
+        if (auto signal = outbound_signal.lock())
+            signal->notify();
+    }
     return true;
 }
 bool PartyLink::admit_incoming(MemberId sender, std::span<const std::uint8_t> bytes) {
@@ -374,7 +382,7 @@ void party_camera(const void* session, WatchCamera mode, unsigned target) {
     std::scoped_lock lock(p->mutex);
     if (mode <= WatchCamera::Director)
         p->camera = mode;
-    p->target = std::min(target, 3U);
+    p->target = std::min(target, RacingPorts - 1U);
 }
 bool prepare_racing_ports(Party& party, std::string& error) {
     auto snapshot = party.snapshot();
@@ -386,8 +394,8 @@ bool prepare_racing_ports(Party& party, std::string& error) {
     for (auto& m : snapshot.members)
         if (m.role == Role::Racer)
             racers.push_back(&m);
-    if (racers.size() < 2 || racers.size() > 4) {
-        error = "A race needs two to four racers.";
+    if (racers.size() < 2 || racers.size() > RacingPorts) {
+        error = "A race needs two to eight racers.";
         return false;
     }
     std::sort(racers.begin(), racers.end(),

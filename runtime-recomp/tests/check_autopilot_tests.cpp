@@ -1,6 +1,7 @@
 #include "netplay/check_autopilot.hpp"
 #include "autopilot_symbols.hpp"
 #include "netplay/check_course.hpp"
+#include "netplay/minigame_seats.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -474,6 +475,12 @@ void determinism_case() {
     view[0].boost_timer = 0;
     const auto first = check_autopilot_input(view, 0, 5000);
     assert(check_autopilot_input(view, 0, 5000) == first);
+    view[0].race_finished = true;
+    assert(check_autopilot_input(view, 0, 5009) == PackedInput{});
+    const auto confirm = check_autopilot_input(view, 0, 5010);
+    assert(confirm.buttons == A && !confirm.stick_x && !confirm.stick_y);
+    assert(check_autopilot_input(view, 0, 5010) == confirm);
+    assert(check_autopilot_input(view, 0, 5011) == PackedInput{});
 }
 
 void mode_cases() {
@@ -571,6 +578,23 @@ void capture_case() {
         assert(!capture_autopilot_observations(ram.bytes.data(), ram.bytes.size(), revision)[1].valid);
         assert(!capture_autopilot_observations(nullptr, 0, revision)[1].valid);
         assert(!capture_autopilot_observations(ram.bytes.data(), ram.bytes.size(), 99)[1].valid);
+
+        // Ports 4..7 (offline eight-human prototype): the same racer moved to
+        // port 6 with playerIndex 6 counts only when the caller admits it.
+        ram.put(s.checkpoint_count, 6, 4);
+        ram.put(Data + 0x192, 0, 1);
+        ram.put(Ports + 4, 0, 4);
+        ram.put(Ports + 6 * 4, Object, 4);
+        ram.put(Data, 6, 2);
+        assert(!capture_autopilot_observations(ram.bytes.data(), ram.bytes.size(), revision)[1].valid);
+        assert(!capture_autopilot_observation(ram.bytes.data(), ram.bytes.size(), revision, 6, 3).valid);
+        const auto sixth = capture_autopilot_observation(ram.bytes.data(), ram.bytes.size(), revision, 6, 7);
+        assert(sixth.valid && sixth.position.x == 10 && sixth.next_checkpoint == 0);
+        assert(!capture_autopilot_observation(ram.bytes.data(), ram.bytes.size(), revision, 5, 7).valid);
+        assert(!capture_autopilot_observation(ram.bytes.data(), ram.bytes.size(), revision, 8, 7).valid);
+        // A CPU racer (-1) is never driven.
+        ram.put(Data, 0xFFFF, 2);
+        assert(!capture_autopilot_observation(ram.bytes.data(), ram.bytes.size(), revision, 6, 7).valid);
     }
 }
 
@@ -649,6 +673,16 @@ void capture_extras_case() {
         ram.put(DataA + 0x1D6, 2, 1);
         view = capture_autopilot_observations(ram.bytes.data(), ram.bytes.size(), revision);
         assert(!view[0].has_zipper && view[0].has_balloon);
+        // No spline. Only the opt-in battle driver reads live opponents
+        // and pickups, and the regular steering observation stays invalid.
+        ram.put(s.checkpoint_count, 0, 4);
+        ram.put(DataB + 0x1D8, 1, 1);
+        view = capture_autopilot_observations(ram.bytes.data(), ram.bytes.size(), revision, false);
+        assert(!view[0].valid && !view[0].arena_racer);
+        view = capture_autopilot_observations(ram.bytes.data(), ram.bytes.size(), revision, true);
+        assert(!view[0].valid && view[0].arena_racer && view[0].has_balloon);
+        assert(view[0].has_opponent && view[0].opponent.x == -100 && view[0].balloon_quantity == 2);
+        ram.put(s.checkpoint_count, 6, 4);
         // No item: weapon stays unknown. Missing tables leave defaults.
         ram.put(DataA + 0x173, 0, 1);
         ram.put(s.object_count, 0, 4);
@@ -658,6 +692,40 @@ void capture_extras_case() {
         assert(view[0].valid && view[0].weapon_id == -1 && !view[0].has_zipper && !view[0].has_balloon);
         assert(!view[0].has_ahead && !view[0].has_behind && view[0].race_start_timer == 0);
     }
+}
+
+void arena_case() {
+    AutopilotObservation racer;
+    racer.arena_racer = true;
+    racer.heading = heading_for(0, 1);
+    racer.velocity = -5;
+    racer.has_balloon = racer.has_opponent = true;
+    racer.balloon = {100, 0, 200};
+    racer.opponent = {-100, 0, 200};
+    assert(check_arena_input(racer, 0, 10).stick_x < 0);
+    racer.balloon_quantity = 1;
+    assert(check_arena_input(racer, 0, 10).stick_x > 0);
+    assert(check_arena_input(racer, 0, 24).buttons & Z);
+    assert(!(check_arena_input(racer, 0, 25).buttons & Z));
+    racer.velocity = 0;
+    assert(check_arena_input(racer, 0, 98).buttons == B);
+    racer.race_finished = true;
+    assert(check_arena_input(racer, 0, 120) == PackedInput{});
+    assert(check_arena_input(racer, 0, 122) == (PackedInput{A, 0, 0}));
+    int moves = 0, confirms = 0;
+    for (unsigned age = 0; age < 400; ++age) {
+        assert(check_arena_rematch_input(false, age) == PackedInput{});
+        const auto input = check_arena_rematch_input(true, age);
+        if (input.stick_y) {
+            assert(age >= 60 && !confirms && input.stick_y < 0);
+            ++moves;
+        }
+        if (input.buttons) {
+            assert(moves == 1 && input.buttons == A && !input.stick_y);
+            ++confirms;
+        }
+    }
+    assert(moves == 1 && confirms == 1);
 }
 
 // DKR_OWNED_CHECK_TRACK: the host moves the cursor one row per pulse, nobody
@@ -687,6 +755,59 @@ void course_select_case() {
         assert(row == 0 || host_confirm >= last_move + 40);
     }
 }
+
+// DKR_OWNED_CHECK_MINIGAME: down to the world, right to its minigame, and back
+// left to the world's first race afterwards. Nobody presses A on the way.
+void minigame_select_case() {
+    for (const bool back : {false, true})
+        for (int world = 0; world < kCheckCourseWorlds; ++world) {
+            int down = 0, sideways = 0;
+            std::uint32_t last_move = 0, host_confirm = 0, peer_confirm = 0;
+            for (std::uint32_t age = 0; age < 600; ++age) {
+                const auto host = check_minigame_select_input(world, true, age, back);
+                const auto peer = check_minigame_select_input(world, false, age, back);
+                if (host && !host->buttons) {
+                    assert(!host_confirm && (host->stick_x == 0) != (host->stick_y == 0));
+                    assert(!host->stick_y || (host->stick_y < 0 && !sideways));
+                    down += host->stick_y != 0;
+                    sideways += host->stick_x > 0 ? 1 : host->stick_x < 0 ? -1 : 0;
+                    last_move = age;
+                }
+                if (host && host->buttons && !host_confirm)
+                    host_confirm = age;
+                if (peer && !peer_confirm) {
+                    assert(peer->buttons == 0x8000 && !peer->stick_x && !peer->stick_y);
+                    peer_confirm = age;
+                }
+            }
+            assert(down == (back ? 0 : world) && sideways == (back ? -5 : 5));
+            assert(host_confirm == peer_confirm && host_confirm >= last_move + 40);
+        }
+}
+
+// Who plays a minigame: the first four ports, whatever the lobby's size.
+void minigame_seats_case() {
+    using namespace minigames;
+    assert(is_minigame(64) && is_minigame(65) && is_minigame(66));
+    assert(!is_minigame(0) && !is_minigame(5) && !is_minigame(8) && !is_minigame(63) && !is_minigame(67));
+    assert(players(2) == 0x3 && players(3) == 0x7 && players(4) == 0xF);
+    for (unsigned racers = 5; racers <= 8; ++racers) {
+        assert(players(racers) == 0xF);
+        for (unsigned port = 0; port < racers; ++port) {
+            const auto arena = view(false, 64, port, racers);
+            assert(arena.running && arena.watching == (port >= 4) && arena.cameras == 4);
+            const auto race = view(false, 0, port, racers);
+            assert(!race.running && !race.watching && race.cameras == racers);
+            assert(!view(true, 64, port, racers).running); // The results screen is for everyone.
+        }
+        assert(!view(false, 64, racers, racers).watching); // A real spectator is not a racer left over.
+    }
+    for (unsigned racers = 1; racers <= 4; ++racers)
+        for (unsigned port = 0; port < racers; ++port) {
+            const auto arena = view(false, 66, port, racers);
+            assert(!arena.running && !arena.watching && arena.cameras == racers && plays(port, racers));
+        }
+}
 } // namespace
 
 int main() {
@@ -712,7 +833,10 @@ int main() {
     expert_is_faster_case();
     capture_case();
     capture_extras_case();
+    arena_case();
     course_select_case();
+    minigame_select_case();
+    minigame_seats_case();
     std::puts("check autopilot ok");
     return 0;
 }

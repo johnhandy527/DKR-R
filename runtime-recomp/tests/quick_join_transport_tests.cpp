@@ -1,4 +1,5 @@
 #include "direct_session.hpp"
+#include "../src/game/library_ui/online_invite.hpp"
 #include "netplay_protocol.hpp"
 #include "session_transport.hpp"
 #include "transport_send_policy.hpp"
@@ -154,6 +155,12 @@ int main() {
     histogram.observe(5000);
     assert(histogram.summary().maximum_ms == 5000);
     assert(valid_quick_join_code("ABCDE"));
+    namespace invite = dkr::library_ui::invites;
+    assert(invite::parse("dkrr://join/ABCDE.1800000600", 1800000000) == "ABCDE");
+    for (auto bad : {"dkrr://join/ABCDE.1800000601", "dkrr://join/ABCDE.1800000000", "dkrr://join/ABCDI.1800000600",
+                     "dkrr://join/ABCDE.1800000600?x=1", "dkrr://join/ABCDE.1800000600 --online-host",
+                     "dkrr://127.0.0.1/ABCDE", "file:///bad"})
+        assert(invite::parse(bad, 1800000000).empty());
     assert(valid_quick_join_code("ab-c de"));
     assert(!valid_quick_join_code("ABCDO"));
     // Frame commits and their repairs use a dedicated reliable/unordered lane.
@@ -170,6 +177,13 @@ int main() {
     auto quick_join_transport = make_quick_join_session_transport(true, "ABCDE", transport_error);
     assert(quick_join_transport);
     assert(quick_join_transport->maximum_plaintext_datagram_bytes() == protocol::kMaximumQuickJoinDatagramBytes);
+    QuickJoinRelay relay{"127.0.0.1", 3478, "fixture", "", true};
+    assert(!make_quick_join_session_transport(true, "ABCDE", transport_error, &relay));
+    relay.password = "test-only";
+    assert(!make_quick_join_session_transport(false, "ABCDE", transport_error, &relay));
+    assert(transport_error.find(relay.password) == std::string::npos);
+    assert(make_quick_join_session_transport(true, "ABCDE", transport_error, &relay));
+    assert(transport_error.empty());
 
     // The live rendezvous smoke test is opt-in so ordinary/offline CI never
     // depends on a third-party service. Release validation explicitly enables

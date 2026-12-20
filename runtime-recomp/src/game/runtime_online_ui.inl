@@ -1529,6 +1529,8 @@ void OlRequestJoin(const OnlineFrame& frame) {
     g_online_page.join_error.clear();
     g_online_page.join_attempted = true;
     std::string error;
+    if (frame.view.state == dkr::runtime::netplay::ConnectionState::Failed)
+        dkr::runtime::netplay::session().disconnect("Retrying Quick Join.");
     ConfigurePartyJoin();
     if (!dkr::runtime::netplay::session().join(code, g_online_player_name, error)) {
         g_online_page.join_error = error;
@@ -1984,7 +1986,7 @@ void DrawOlHostSettings(float width) {
                                &g_online_allow_spectators, inner, false);
         static const std::vector<std::string> ownership{"Host until character select", "Host for shared menus",
                                                         "All players"};
-        static const std::vector<std::string> racers{"2", "3", "4"};
+        static const std::vector<std::string> racers{"2", "3", "4", "5", "6", "7", "8"};
         PaddockGap(16.F);
         changed |= OlSelect("menu-ownership", "Who controls the menus?", &g_online_host_control, ownership, inner);
         PaddockGap(16.F);
@@ -1994,7 +1996,10 @@ void DrawOlHostSettings(float width) {
             changed = true;
         }
         PaddockGap(16.F);
-        OlParagraph("Adventure supports 2 players. Races and minigames support up to 4.", 15.F, kOlSoft, inner);
+        OlParagraph("Adventure supports 2 players, boss races included. Races support up to 8. Minigames have 4 "
+                    "players: racers 5 to 8 watch them. With 5 or more racers everyone sees their own racer full "
+                    "screen.",
+                    15.F, kOlSoft, inner);
         PaddockGap(16.F);
         OlParagraph("Online mode: Rollback", 15.F, kOlCream, inner);
         PaddockGap(16.F);
@@ -2019,6 +2024,11 @@ void DrawOlHostSettings(float width) {
             "##development-lobby", "Development lobby",
             "Allows host tool commands. All racers must agree. Progress is temporary; achievements are paused.",
             &g_online_development, inner, false);
+        PaddockGap(16.F);
+        changed |= OlSwitchRow(
+            "##full-detail-lobby", "Full detail",
+            "Single-player racer detail, draw distance and scenery for every racer. All racers need this build.",
+            &g_online_full_detail, inner, false);
         if (changed)
             SaveSettings();
     });
@@ -2273,15 +2283,60 @@ void DrawOlFriends(float width, const OnlineFrame& frame) {
         if (!latest.contains(invite.friend_identity))
             latest[invite.friend_identity] = invite;
     }
+    const auto cloud = dkr::store::service().view();
+    std::vector<FriendView> visible = snapshot->friends;
+    std::map<std::string, std::string> account_rows;
+    std::set<std::string> aliases;
+    const bool connected = cloud && !cloud->friends_owner.empty();
+    if (connected) {
+        for (const auto& contact : cloud->synced_friends) {
+            if (contact.state == "incoming" || contact.state == "outgoing")
+                continue;
+            // Retain local invitation capability only on the device that earned it.
+            FriendView* match = nullptr;
+            for (auto& local : visible) {
+                if (std::find(contact.identities.begin(), contact.identities.end(), local.identity) ==
+                    contact.identities.end())
+                    continue;
+                if (!match || (!match->online && local.online)) {
+                    if (match)
+                        aliases.insert(match->identity);
+                    match = &local;
+                } else
+                    aliases.insert(local.identity);
+            }
+            if (match) {
+                match->nickname = contact.nickname;
+                if (contact.state == "blocked" && !match->blocked) {
+                    match->blocked = true;
+                    match->online = false;
+                    account_rows[match->identity] = "Blocked on your account";
+                }
+                continue;
+            }
+            FriendView saved;
+            saved.identity = "account-" + contact.tag;
+            saved.display_name = contact.name;
+            saved.nickname = contact.nickname;
+            saved.blocked = contact.state == "blocked";
+            saved.online = cloud->friends_current && contact.online && !saved.blocked;
+            account_rows[saved.identity] = saved.blocked              ? "Blocked on your account"
+                                           : contact.state == "saved" ? "Saved contact"
+                                           : saved.online             ? "Online on another device"
+                                                                      : "Account friend";
+            visible.push_back(std::move(saved));
+        }
+        std::erase_if(visible, [&](const FriendView& f) { return aliases.contains(f.identity); });
+    }
     std::size_t online_count = 0U;
-    for (const FriendView& racer : snapshot->friends) {
+    for (const FriendView& racer : visible) {
         if (racer.online && !racer.blocked)
             ++online_count;
     }
     // Search, filter and sort.
     const std::string query = LowerAscii(OlTrimmed(g_friend_search));
     std::vector<FriendView> racers;
-    for (const FriendView& racer : snapshot->friends) {
+    for (const FriendView& racer : visible) {
         const bool filter =
             g_friend_filter == 0 || (g_friend_filter == 3 && racer.blocked) ||
             (!racer.blocked && ((g_friend_filter == 1 && racer.online) || (g_friend_filter == 2 && !racer.online)));
@@ -2368,6 +2423,13 @@ void DrawOlFriends(float width, const OnlineFrame& frame) {
         row.name = racer.display_name;
         row.label = FriendDisplayLabel(racer);
         const std::string identity = racer.identity;
+        if (const auto saved = account_rows.find(identity); saved != account_rows.end()) {
+            row.status = saved->second;
+            row.dimmed = racer.blocked;
+            row.dot = racer.online ? kOlGoText : row.dot;
+            friends.push_back(std::move(row));
+            continue;
+        }
         if (racer.blocked) {
             row.status = "Blocked";
             row.dimmed = true;
@@ -2478,6 +2540,13 @@ void DrawOlFriends(float width, const OnlineFrame& frame) {
                 OlAddFriend();
         }
         PaddockGap(16.F);
+        if (connected) {
+            OlParagraph(cloud->friends_current
+                            ? "Friends synced with your account. Use a Friend Code to connect saved contacts here."
+                            : "Friends sync interrupted. Retrying automatically.",
+                        13.F, kOlSoft, inner);
+            PaddockGap(10.F);
+        }
         // Toolbar.
         OlInputOptions search;
         search.hint = "Search names or nicknames";
@@ -2667,7 +2736,7 @@ float DrawOlLive(ImDrawList* draw, ImVec2 at, std::string_view text) {
 constexpr float kOlPlateWidth = 16.0F * 2.0F + 5.0F * 50.0F + 4.0F * 6.0F;
 
 float OlPlateHeight(bool host) {
-    return 14.0F + OlSignType(15.0F).line + 10.0F + 58.0F + (host ? 10.0F + 40.0F : 0.0F) + 12.0F;
+    return 14.0F + OlSignType(15.0F).line + 10.0F + 58.0F + (host ? 10.0F + 40.0F + 48.0F : 0.0F) + 12.0F;
 }
 
 void DrawOlPlate(ImVec2 at, float width, const OnlineFrame& frame) {
@@ -2702,6 +2771,15 @@ void DrawOlPlate(ImVec2 at, float width, const OnlineFrame& frame) {
                 g_online_action_status.clear();
                 OlNotify("Lobby code copied.");
             }
+        }
+        ImGui::SetCursorScreenPos({at.x + 16.0F, y + 48.0F});
+        if (OlButton("Copy invite link", OlTone::PlateStrong, width - 32.0F,
+                     "Anyone with the link can request to join for 10 minutes.")) {
+            const auto url = dkr::library_ui::invites::link(code);
+            if (!url.empty() && SDL_SetClipboardText(url.c_str()) == 0)
+                OlNotify("Invite link copied. Share it privately.");
+            else
+                OlNotify("Could not copy the invite. Use Copy code.");
         }
         ImGui::SetCursorScreenPos({at.x + 16.0F + OlButtonWidth("Copy code") + 8.0F, y});
         const OlDisabled disabled(frame.busy);
@@ -2746,7 +2824,16 @@ void DrawOlGrid(float width, const OnlineFrame& frame) {
             player.peer_id = dkr::relay::lobby_card_peer(proxy_routes, player.peer_id, player.host,
                                                          slot == view.local_slot, slot, view.room.generation);
     const int maximum = std::clamp<int>(view.room.rules.maximum_players, 2, static_cast<int>(card_players.size()));
-    const int columns = width < 660.F ? 1 : 2;
+    // More than four racers use smaller cards that stay side by side on narrow
+    // windows and the Steam Deck, so the ready button is not pushed far down.
+    const bool compact = maximum > 4;
+    const float badge = compact ? 40.0F : 54.0F;
+    const float avatar = compact ? 30.0F : 38.0F;
+    const float gutter = compact ? 9.0F : 12.0F;
+    const float number_height = compact ? 20.0F : 26.0F;
+    const float row_gap = compact ? 8.0F : 12.0F;
+    const float least_height = compact ? 58.0F : 76.0F;
+    const int columns = width < (compact ? 480.F : 660.F) ? 1 : 2;
     const float cell = (width - 14.0F * (columns - 1)) / columns;
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     ImDrawList* draw = ImGui::GetWindowDrawList();
@@ -2754,10 +2841,10 @@ void DrawOlGrid(float width, const OnlineFrame& frame) {
     const PaddockType meta = OlRead(13.0F, false, 1.5F);
     const PaddockType meta_bold = OlRead(13.0F, true, 1.5F);
     // Measure every slot, then lay rows out at their tallest.
-    std::vector<float> heights(static_cast<std::size_t>(maximum), 76.0F);
+    std::vector<float> heights(static_cast<std::size_t>(maximum), least_height);
     const auto body_width = [&](const Player& player, bool removable) {
-        return cell - 54.0F - 12.0F - (player.occupied ? 38.0F + 12.0F : 0.0F) - 10.0F -
-               (removable ? 40.0F + 12.0F : 0.0F);
+        return cell - badge - gutter - (player.occupied ? avatar + gutter : 0.0F) - 10.0F -
+               (removable ? 40.0F + gutter : 0.0F);
     };
     const auto meta_items = [&](std::size_t slot) {
         const Player& player = card_players[slot];
@@ -2779,23 +2866,39 @@ void DrawOlGrid(float width, const OnlineFrame& frame) {
         const char* save_text = OlPartyActive() ? (g_ol_party.save_ready ? "Session ready" : "Syncing session...")
                                 : view.online_save_ready[slot] ? "Save ready"
                                                                : "Syncing save...";
-        items.push_back({PaddockMeasure(meta, save_text), [&, save_text](ImVec2 at) {
-                             PaddockDrawRun(draw, meta, at, PaddockCol(kOlSoft), save_text,
-                                            save_text + std::strlen(save_text));
-                         }});
+        // A small card mentions the session only while it is still on its way.
+        if (!compact || !(OlPartyActive() ? g_ol_party.save_ready : view.online_save_ready[slot]))
+            items.push_back({PaddockMeasure(meta, save_text), [&, save_text](ImVec2 at) {
+                                 PaddockDrawRun(draw, meta, at, PaddockCol(kOlSoft), save_text,
+                                                save_text + std::strlen(save_text));
+                             }});
         auto ping = dkr::relay::lobby_card_ping(proxy_routes, player.peer_id, player.host, you, unsigned(slot),
                                                 view.room.generation);
+        if (!ping.ms && !player.host) {
+            const unsigned measured = you && OlPartyActive() && !view.host ? g_ol_party.host_rtt : player.ping_ms;
+            if (measured > 0U && measured < 5000U) {
+                ping.ms = measured;
+                ping.detail = "Last measured round trip to the host in milliseconds. Lower is better.";
+            }
+        }
         ping.text = ping.ms ? dkr::localisation::format("online.ping", {{"ms", std::to_string(ping.ms)}})
                             : std::string(dkr::localisation::source(ping.text));
         ping.detail = dkr::localisation::source(ping.detail);
+        auto route = dkr::relay::lobby_card_route(proxy_routes, player.peer_id, player.host, you, unsigned(slot),
+                                                  view.room.generation);
+        route.text = dkr::localisation::relay_caption(route.text, route.proxy);
+        if (compact) // The route has no line of its own there; "ms" alone is clear.
+            ping.detail += "\n" + route.text;
+        const std::string suffix = compact ? std::string() : std::string(dkr::localisation::text("online.to_host"));
+        if (compact && ping.ms)
+            ping.text = std::to_string(ping.ms) + " ms";
         const float ping_width = (ping.ms ? 19.F : 0.F) + PaddockMeasure(meta, ping.text);
-        if (!player.host || you)
-            items.push_back({ping_width, [&, ping, ping_width](ImVec2 at) {
+        if (player.occupied)
+            items.push_back({ping_width, [&, ping, ping_width, suffix](ImVec2 at) {
                                  if (!ping.ms)
                                      PaddockDrawRun(draw, meta, at, PaddockCol(kOlSoft), ping.text.data(),
                                                     ping.text.data() + ping.text.size());
                                  if (ping.ms) {
-                                     const auto suffix = dkr::localisation::text("online.to_host");
                                      const auto x = at.x + DrawOlPing(draw, at, meta.line, ping.ms);
                                      PaddockDrawRun(draw, meta, {x, at.y}, PaddockCol(kOlSoft), suffix.data(),
                                                     suffix.data() + suffix.size());
@@ -2804,9 +2907,8 @@ void DrawOlGrid(float width, const OnlineFrame& frame) {
                                      ImGui::IsMouseHoveringRect(at, {at.x + ping_width, at.y + meta.line}))
                                      ImGui::SetTooltip("%s", ping.detail.c_str());
                              }});
-        auto route = dkr::relay::lobby_card_route(proxy_routes, player.peer_id, player.host, you, unsigned(slot),
-                                                  view.room.generation);
-        route.text = dkr::localisation::relay_caption(route.text, route.proxy);
+        if (compact)
+            return items;
         const auto route_text = PaddockEllipsize(
             meta, route.text, std::max(40.F, body_width(player, OlPartyActive() || (view.host && !you))));
         const float route_width = PaddockMeasure(meta, route_text);
@@ -2839,7 +2941,7 @@ void DrawOlGrid(float width, const OnlineFrame& frame) {
         const float body = body_width(player, removable);
         const float body_height = strong.line + 3.0F + measure_meta(meta_items(static_cast<std::size_t>(slot)), body);
         heights[static_cast<std::size_t>(slot)] =
-            std::max(76.0F, body_height + 20.0F) +
+            std::max(least_height, body_height + (compact ? 14.0F : 20.0F)) +
             (OlLobbyFriendAction(player.peer_id, static_cast<std::size_t>(slot) == view.local_slot) ? 48.F : 0.F);
     }
     float y = origin.y;
@@ -2865,20 +2967,21 @@ void DrawOlGrid(float width, const OnlineFrame& frame) {
             } else {
                 PaddockStroke(draw, a, b, PaddockRound(10.0F), PaddockCol(0x1A3B4D), 2.0F);
             }
-            PaddockFill(draw, a, {a.x + 54.0F, b.y}, {10.0F, 0.0F, 0.0F, 10.0F},
+            PaddockFill(draw, a, {a.x + badge, b.y}, {10.0F, 0.0F, 0.0F, 10.0F},
                         player.occupied ? PaddockMix(PaddockRgb(0x174A63), PaddockRgb(0x10705E), ready)
                                         : PaddockCol(0xFFFFFF, 8U));
             const std::string number = "P" + std::to_string(slot + 1U);
             ImFont* jumpman = g_font_heading != nullptr ? g_font_heading : ImGui::GetFont();
-            const ImVec2 number_size = jumpman->CalcTextSizeA(26.0F, FLT_MAX, 0.0F, number.c_str());
-            const ImVec2 number_at{std::round(a.x + (54.0F - number_size.x) * 0.5F),
+            const ImVec2 number_size = jumpman->CalcTextSizeA(number_height, FLT_MAX, 0.0F, number.c_str());
+            const ImVec2 number_at{std::round(a.x + (badge - number_size.x) * 0.5F),
                                    std::round(a.y + (row_height - number_size.y) * 0.5F)};
             if (player.occupied) {
-                draw->AddText(jumpman, 26.0F, {number_at.x, number_at.y + 2.0F}, PaddockCol(0x031623), number.c_str());
+                draw->AddText(jumpman, number_height, {number_at.x, number_at.y + 2.0F}, PaddockCol(0x031623),
+                              number.c_str());
             }
-            draw->AddText(jumpman, 26.0F, number_at, PaddockCol(player.occupied ? kOlCream : 0x4F7D92U),
+            draw->AddText(jumpman, number_height, number_at, PaddockCol(player.occupied ? kOlCream : 0x4F7D92U),
                           number.c_str());
-            float x = a.x + 54.0F + 12.0F;
+            float x = a.x + badge + gutter;
             if (!player.occupied) {
                 const char* empty =
                     view.host ? (view.lobby_locked ? "Lobby locked" : "Waiting for a friend") : "Waiting for racers";
@@ -2892,16 +2995,17 @@ void DrawOlGrid(float width, const OnlineFrame& frame) {
             }
             const float friend_footer = OlLobbyFriendAction(player.peer_id, you) ? 48.F : 0.F;
             const float content_height = row_height - friend_footer;
-            DrawOlProfileAvatar(draw, {x, a.y + std::round((content_height - 38.0F) * 0.5F)}, 38.0F,
+            DrawOlProfileAvatar(draw, {x, a.y + std::round((content_height - avatar) * 0.5F)}, avatar,
                                 player.display_name, OlLobbyAvatar(player.peer_id, you));
-            x += 38.0F + 12.0F;
+            x += avatar + gutter;
             const bool removable = OlPartyActive() || view.host && !you;
             const float body = body_width(player, removable);
             const auto items = meta_items(slot);
             const float body_height = strong.line + 3.0F + measure_meta(items, body);
             const float top = a.y + std::round((content_height - body_height) * 0.5F);
             // Name and its tags.
-            const std::string name = PaddockEllipsize(strong, player.display_name, std::max(body - 90.0F, 40.0F));
+            const float tags = compact ? (player.host ? 50.0F : 0.0F) + (you ? 42.0F : 0.0F) : 90.0F;
+            const std::string name = PaddockEllipsize(strong, player.display_name, std::max(body - tags, 40.0F));
             PaddockDrawRun(draw, strong, {x, top}, PaddockCol(0xFFFFFF), name.data(), name.data() + name.size());
             float tag_x = x + PaddockMeasure(strong, name) + 6.0F;
             const float tag_y = top + std::round((strong.line - 17.0F) * 0.5F);
@@ -2925,15 +3029,15 @@ void DrawOlGrid(float width, const OnlineFrame& frame) {
                 }
             }
             if (friend_footer > 0.F) {
-                ImGui::SetCursorScreenPos({a.x + 66.F, b.y - 48.F});
-                DrawOlLobbyFriendAction(player.peer_id, cell - 78.F);
+                ImGui::SetCursorScreenPos({a.x + badge + gutter, b.y - 48.F});
+                DrawOlLobbyFriendAction(player.peer_id, cell - badge - gutter * 2.0F);
             }
             ImGui::PopID();
         }
-        y += row_height + 12.0F;
+        y += row_height + row_gap;
     }
     ImGui::SetCursorScreenPos(origin);
-    ImGui::Dummy({width, y - 12.0F - origin.y});
+    ImGui::Dummy({width, y - row_gap - origin.y});
 }
 
 void DrawOlGate(float width, const OnlineFrame& frame) {
@@ -3082,8 +3186,17 @@ void DrawOlStartBar(float width, const OnlineFrame& frame) {
     } else if (ready < total) {
         hint = std::to_string(ready) + " of " + std::to_string(total) + " racers ready";
     } else {
-        hint = view.host ? "Everyone is ready. Start when you like!"
-                         : "Everyone is ready. The host is starting\xE2\x80\xA6";
+        const auto directory = dkr::online::view();
+        if (!view.host && !directory->official_room.empty()) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(directory->launch_deadline -
+                                                                                  dkr::online::Clock::now())
+                                .count();
+            hint = ms > 0 ? "All ready. Launching in " + std::to_string((ms + 999) / 1000) + " s"
+                          : "All ready. Waiting for the automatic launch...";
+        } else {
+            hint = view.host ? "Everyone is ready. Start when you like!"
+                             : "Everyone is ready. The host is starting\xE2\x80\xA6";
+        }
     }
     OlPanelLook look;
     look.radii = PaddockRound(10.0F);
@@ -3112,7 +3225,7 @@ void DrawOlStartBar(float width, const OnlineFrame& frame) {
         const float button = view.host && pair ? (inner - 10.0F) * 0.5F : inner;
         const bool can_ready = !frame.busy && view.local_online_save_ready && (local_ready || input_available) &&
                                local != nullptr && (!view.room.rules.development || g_online_development_consent);
-        if (OlCta(local_ready ? "NOT READY" : "READY TO RACE", local_ready ? OlCtaColour::Blue : OlCtaColour::Green,
+        if (OlCta(local_ready ? "CANCEL READY" : "READY TO RACE", local_ready ? OlCtaColour::Blue : OlCtaColour::Green,
                   button, !can_ready)) {
             std::string error;
             if (!online.set_ready(!local_ready, error))
@@ -3268,6 +3381,8 @@ void DrawOlLobby(float width, const OnlineFrame& frame) {
                    std::to_string(OlPartySpectators()) + " of 8 spectators. " +
                    (view.lobby_locked ? "Lobby locked." : "Friends can join with the code.");
         OlParagraph(line, 15.0F, kOlSoft, title_width);
+        if (total > minigames::kSeats)
+            OlParagraph(minigames::kLobbyNotice, 15.0F, kOlSoft, title_width);
         PaddockGap(16.0F);
         OlParagraph("ONLINE SESSION SAVE - supplied by " + host_name, 16.0F, kOlCream, title_width);
         OlParagraph("Offline progress stays separate.", 15.0F, kOlSoft, title_width);
@@ -3726,7 +3841,8 @@ void DrawOnlineGuideModal() {
     constexpr std::array<const char*, 5> paragraphs{{
         "Sign in with Discord to browse public lobbies or join with a code.",
         "Choose Public or Private when hosting. The host approves joining players.",
-        "Every racer selects Ready, then the host starts. Spectators do not need a racing slot. Online play uses Rollback.",
+        "Select Ready to race. Official lobbies launch automatically after all 2 to 4 racers stay ready for 15 seconds. "
+        "In player-hosted lobbies the host starts the race. Spectators do not need a racing slot.",
         "Use the same ROM version. The host supplies online mods and a separate online save.",
         "Offline saves stay separate. Troubleshooting tools are available in About DKR-R.",
     }};
@@ -3845,6 +3961,37 @@ void DrawOlMain(float width, const OnlineFrame& frame) {
 
 #include "online_stability/lobby_ui.inl"
 
+// --online-host / --online-join <code> (game_main.cpp): one button press for a
+// launcher that starts DKR-R for its players, done when the button would be
+// enabled. Host approval and every lobby rule stay exactly as for a click.
+bool g_online_launch_host = false;
+std::string g_online_launch_code;
+bool g_online_launch_copy = false; // the host's new lobby code goes to the clipboard once
+std::chrono::steady_clock::time_point g_online_launch_deadline{};
+
+void RunQueuedOnlineLaunch(const OnlineFrame& frame) {
+    if (std::chrono::steady_clock::now() >= g_online_launch_deadline || (frame.active && !g_online_launch_copy)) {
+        g_online_launch_host = g_online_launch_copy = false;
+        g_online_launch_code.clear();
+        return;
+    }
+    if (g_online_launch_copy && frame.in_lobby && frame.view.host && !frame.view.invite.empty()) {
+        g_online_launch_copy = false;
+        if (CopyOnlineInviteToClipboard(frame.view.invite))
+            OlNotify("Lobby code copied.");
+    }
+    if (!g_online_launch_host && g_online_launch_code.empty())
+        return;
+    if (!frame.launcher || !frame.rom_ready || frame.active || OnlineModSelectionLocked() ||
+        (dkr::online::view()->feature_enabled && !dkr::online::view()->connected))
+        return;
+    if (std::exchange(g_online_launch_host, false)) {
+        g_online_launch_copy = CreateOnlineLobby();
+    } else if (SetOnlineInvite(std::exchange(g_online_launch_code, {}))) {
+        OlRequestJoin(frame);
+    }
+}
+
 void DrawOnlinePage(float available_width, bool launcher, bool rom_ready) {
     using namespace dkr::runtime::netplay;
     DirectSession& online = session();
@@ -3877,6 +4024,7 @@ void DrawOnlinePage(float available_width, bool launcher, bool rom_ready) {
         has_space = in_lobby && view.host && !view.lobby_locked && !g_ol_party.link.stopping &&
                     !g_ol_rollback_check.active && g_ol_party.link.party.members.size() < lobby_party::MaximumMembers;
     const OnlineFrame frame{view, launcher, rom_ready, active, joining, in_lobby, busy, has_space};
+    RunQueuedOnlineLaunch(frame);
     if (!launcher || active)
         DrawInviteInbox(std::max(available_width, 1.F));
     // A new session opens its lobby; leaving goes back to where you were.

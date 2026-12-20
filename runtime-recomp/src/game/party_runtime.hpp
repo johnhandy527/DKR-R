@@ -4,6 +4,7 @@
 #include "owned_game.hpp"
 #include "online_stability/party_pacing.hpp"
 #include "online_stability/peer_clock.hpp"
+#include "online_stability/start_progress.hpp"
 #include <functional>
 
 namespace dkr::runtime::spectators {
@@ -18,6 +19,9 @@ class PartyRuntime final {
     bool begin(std::string& error);
     // Cross-check confirmed-state hashes with the other racers (state_cross_check.hpp).
     void enable_state_check(bool enabled);
+    // Wall-clock pacing is opt-in. Callers driving a supplied timeline
+    // must be independent of worker load and the operating system clock.
+    void use_live_clock(std::function<net::PackedInput()> sample = {});
     bool pulse(Clock::time_point now, net::PackedInput input, std::string& error);
     bool watching() const;
     unsigned local_port() const;
@@ -25,6 +29,7 @@ class PartyRuntime final {
     std::uint32_t confirmed() const;
     net::experimental::Statistics statistics() const;
     std::string status() const;
+    dkr::online_stability::StartProgress start_progress() const;
     bool replay_ready() const;
     dkr::online_stability::Pause pause_reason() const;
 

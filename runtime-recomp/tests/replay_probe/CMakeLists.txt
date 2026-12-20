@@ -65,6 +65,12 @@ add_executable(
     probe_native.c
     probe_eeprom.cpp
     probe_policies.cpp
+    probe_eight.cpp
+    probe_select.cpp
+    probe_extras.cpp
+    probe_signs.cpp
+    probe_rankings.cpp
+    probe_modes.cpp
     probe_presentation.c
     probe_main.cpp
     probe_component.c

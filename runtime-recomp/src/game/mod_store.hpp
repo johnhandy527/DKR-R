@@ -36,7 +36,16 @@ struct LeaderboardTrackQuery {
 };
 struct LauncherSignIn;
 enum class SignInMode { Browser, AnotherDevice };
+struct SyncedFriend {
+    std::string tag, name, nickname, state;
+    bool online = false;
+    std::vector<std::string> identities;
+    bool operator==(const SyncedFriend&) const = default;
+};
 struct Snapshot {
+    std::string friends_owner;
+    bool friends_current = false;
+    std::vector<SyncedFriend> synced_friends;
     std::shared_ptr<const Json> items = std::make_shared<const Json>(Json::array());
     std::shared_ptr<const Json> speedrun_catalogue, speedrun_board;
     std::string speedrun_error;
@@ -64,6 +73,9 @@ class Service {
     Service& operator=(const Service&) = delete;
     void configure(const std::filesystem::path&, std::string version);
     std::shared_ptr<const Snapshot> view() const;
+    Json sync_catalogue(std::stop_token stop);
+    std::vector<std::uint8_t> sync_release(std::string id, std::string digest, std::uint64_t size, std::stop_token stop,
+                                           const std::function<void(std::size_t)>& received);
     void refresh();
     void load_leaderboards(std::string cursor = {}, std::optional<LeaderboardTrackQuery> track = {});
     Json overall_rankings(const std::string& player = {}, unsigned offset = 0);
@@ -75,6 +87,7 @@ class Service {
     std::vector<PublishedReplayTime> published_replay_times();
     void review_ranked_run(const std::string& id, bool publish, std::string reason);
     void save_ranked_replay(const std::string& id, const std::filesystem::path& destination, bool own_run);
+    Json web_room(Json event, unsigned& epoch, std::stop_token stop);
     void gameplay(bool active);
     void set_cloud_saves(const std::string& account, bool enabled);
     void sync_cloud_saves(const std::string& account, cloud_saves::SyncScope scope = cloud_saves::SyncScope::All);

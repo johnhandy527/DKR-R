@@ -1,6 +1,7 @@
 #include "session_content/policy.hpp"
 #include "../shared_saves.hpp"
 #include "legacy_mod_launch.hpp"
+#include <cstdio>
 #include "personal_adventure_paths.hpp"
 #include "vehicle_binding.hpp"
 #include "legacy_track_catalog.hpp"
@@ -156,10 +157,10 @@ std::shared_ptr<const PreparedModLaunch> prepare_mod_launch(const std::filesyste
     report("Preparing the isolated game asset session");
     // Character IDs are allocated first. Publish dkrmap IDs against that
     // namespace, then retain the same immutable artwork in every scene bank.
-    auto artwork =
-        std::make_shared<const AssetBank::Overrides>(publish_dkrmap_artwork(names ? names->apply(stock) : stock));
+    auto character_bank = names ? names->apply(stock) : stock;
+    auto artwork = std::make_shared<const AssetBank::Overrides>(publish_dkrmap_artwork(character_bank));
     auto vehicle_resources = vehicles::prepare_resources(
-        stock, AssetBank::append_artwork(names ? names->apply(stock) : stock, *artwork), names, std::move(cars));
+        stock, AssetBank::append_artwork(std::move(character_bank), *artwork), names, std::move(cars));
     auto session = std::make_shared<RuntimeSession>(
         stock, names, std::vector<Bytes>{}, [artwork, vehicle_resources](std::shared_ptr<const AssetBank> bank) {
             return vehicle_resources->apply(AssetBank::append_artwork(std::move(bank), *artwork));
@@ -261,6 +262,8 @@ bool ModLaunch::start(std::filesystem::path config, std::filesystem::path rom, b
                 state_.busy = false;
             } catch (const std::exception& error) {
                 std::lock_guard lock(mutex_);
+                std::fprintf(stderr, "[mods][launch] mode=%s stage=%s outcome=%s\n", online ? "online" : "offline",
+                             state_.stage.c_str(), stop.stop_requested() ? "cancelled" : "failed");
                 state_.busy = false;
                 state_.error = error.what();
             } catch (...) {
