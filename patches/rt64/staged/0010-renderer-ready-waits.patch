@@ -1,12 +1,9 @@
 diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
 --- a/src/hle/rt64_present_queue.cpp
 +++ b/src/hle/rt64_present_queue.cpp
-@@ -4,4 +4,5 @@
- 
- #include "performance_trace.hpp"
+@@ -6,1 +6,2 @@
 +#include "renderer_queue_completion.hpp"
- #include "netplay/experimental_present_gate.hpp"
- #include "netplay/experimental_performance.hpp"
+ #include "rt64_present_queue.h"
 @@ -40,5 +41,5 @@
          writeCursor = 0;
          barrierCursor = 0;

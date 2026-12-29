@@ -743,7 +743,7 @@
     },
     {
       "path": "patches/rt64/staged/0020-trace-presented-frame-source.patch",
-      "sha256": "137e207cbcaadcf467ed6e5cb240b234e47219ff91eee978e7ac74a4a3d29d5c"
+      "sha256": "6719f2c26768d2177e2bb3f08c2ff0e375ee757aadca7e0d30a24fb5eecd9a53"
     },
     {
       "path": "patches/rt64/staged/0021-trace-raster-workloads.patch",
@@ -771,7 +771,7 @@
     },
     {
       "path": "patches/rt64/staged/0010-renderer-ready-waits.patch",
-      "sha256": "9ffbc6970a62c90c4340a25266e169ebaf4997ea33224c301b0d2d20e53ff8dd"
+      "sha256": "822ec741b08324e697072066df3a0ddf2a689e391dd4d90957e7f8c45bbdf2e8"
     },
     {
       "path": "patches/rt64/staged/0009-batch-menu-texture-preloads.patch",
