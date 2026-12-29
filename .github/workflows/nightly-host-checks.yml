@@ -17,13 +17,15 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+# macOS jobs run on macos-15-intel: the hosted macOS arm64 pool (macos-15) kept cancelling
+# nightly jobs with "The job was not acquired by Runner of type hosted" (runs #9-#12).
 jobs:
   sanitizers:
     name: ASan + UBSan (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, macos-15]
+        runner: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     defaults:
@@ -79,7 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, macos-15, windows-2022]
+        runner: [ubuntu-24.04, macos-15-intel, windows-2022]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     defaults:
