@@ -19,6 +19,7 @@ concurrency:
   cancel-in-progress: true
 # macOS jobs run on macos-15-intel: the hosted macOS arm64 pool (macos-15) kept cancelling
 # nightly jobs with "The job was not acquired by Runner of type hosted" (runs #9-#12).
+# macos-15-intel is slow: its jobs get 60 minutes (Nightly #15 attempt 2 hit the 30-minute limit mid-suite).
 jobs:
   sanitizers:
     name: ASan + UBSan (${{ matrix.runner }})
@@ -27,7 +28,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 60 || 30 }}
     defaults:
       run:
         shell: bash
@@ -83,7 +84,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, macos-15-intel, windows-2022]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 60 || 30 }}
     defaults:
       run:
         shell: bash
