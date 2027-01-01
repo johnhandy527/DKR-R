@@ -1,8 +1,7 @@
 diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
 --- a/src/hle/rt64_present_queue.cpp
 +++ b/src/hle/rt64_present_queue.cpp
-@@ -5,2 +5,3 @@
- #include "performance_trace.hpp"
+@@ -6,1 +6,2 @@
 +#include "renderer_benchmark_trace.hpp"
  #include "renderer_queue_completion.hpp"
 @@ -134,2 +135,4 @@
