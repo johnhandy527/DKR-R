@@ -3897,7 +3897,8 @@ if(BUILD_TESTING)
             FAIL_REGULAR_EXPRESSION "regression checks passed"
     )
     # The synthetic multi-peer runs perform much more work under CPU emulation.
-    if(CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
+    # They are also slow on macOS under ASan + UBSan (Nightly #16 hit 60 seconds).
+    if((CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR) OR APPLE)
         set_tests_properties(DKRRaceReleaseChecks DKRRaceReleaseBeforeChecks PROPERTIES TIMEOUT 240)
     endif()
 
