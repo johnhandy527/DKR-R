@@ -34,7 +34,7 @@ static CAMERA_TLS struct {
     unsigned sky_active, wave_active, wave_block, wave_selection, full_screen;
     dkr_camera_draw_result* result;
     struct {
-        uint32_t first, identity;
+        uint32_t first, identity, object;
     } objects[16];
     unsigned depth;
     const char* failure;
@@ -108,7 +108,7 @@ static uint16_t angle(float value) {
         dkr_camera_fault("camera angle");
     return (uint16_t)(int32_t)lroundf(remainderf(value, 6.28318530718F) * 10430.3783505F);
 }
-static void matrix(uint32_t address, uint32_t identity, unsigned root) {
+static void matrix(uint32_t address, uint32_t identity, unsigned root, uint32_t object) {
     if (address < MATRICES || address > MATRIX_END - 64 || (address & 63))
         dkr_camera_fault("camera matrix allocation");
     for (unsigned i = 0; i < drawing.result->matrix_count; ++i)
@@ -120,10 +120,11 @@ static void matrix(uint32_t address, uint32_t identity, unsigned root) {
     m->address = address;
     m->identity = mix32(drawing.scene ^ (drawing.view * 0x9e3779b9U) ^ identity);
     m->root = root;
+    m->object = object;
 }
 unsigned dkr_presentation_world_origin_matrix(uint8_t* ram, recomp_context* ctx, ...) {
     (void)ram;
-    matrix(read32((uint32_t)ctx->r16), 0x43414d52U, 1);
+    matrix(read32((uint32_t)ctx->r16), 0x43414d52U, 1, 0);
     return 0;
 }
 unsigned dkr_presentation_object_begin(uint8_t* ram, recomp_context* ctx, ...) {
@@ -133,6 +134,7 @@ unsigned dkr_presentation_object_begin(uint8_t* ram, recomp_context* ctx, ...) {
     const uint32_t object = (uint32_t)ctx->r7;
     const uint32_t holder = read32((uint32_t)ctx->r29 + 0x24);
     drawing.objects[drawing.depth].first = read32(holder);
+    drawing.objects[drawing.depth].object = object;
     drawing.objects[drawing.depth++].identity = mix32(object ^ read16(object + 0x2C));
     return 0;
 }
@@ -146,7 +148,7 @@ unsigned dkr_presentation_object_end(uint8_t* ram, recomp_context* ctx, ...) {
     if (end < first || end - first > 256 * 64U || (end - first) % 64)
         dkr_camera_fault("camera object matrix range");
     for (uint32_t p = first; p < end; p += 64)
-        matrix(p, drawing.objects[slot].identity ^ (p - first), 0);
+        matrix(p, drawing.objects[slot].identity ^ (p - first), 0, drawing.objects[slot].object);
     return 0;
 }
 unsigned dkr_extend_hub_segment_bitfield(uint8_t* ram, recomp_context* ctx, ...) {
@@ -256,7 +258,7 @@ unsigned dkr_presentation_wave_matrix(uint8_t* ram, recomp_context* ctx, ...) {
     for (unsigned i = 0; i < 4; ++i)
         identity = mix32(identity ^ read32(transform + i * 4));
     identity ^= mix32(read32(CAMERA_gWaveController)) ^ mix32(read32(CAMERA_gWaveController + 0x28));
-    matrix(read32((uint32_t)ctx->r5), identity, 2);
+    matrix(read32((uint32_t)ctx->r5), identity, 2, 0);
     drawing.wave_selection = 256;
     return 0;
 }
@@ -341,8 +343,10 @@ int CAMERA_ENTRY(uint8_t* ram, size_t bytes, const dkr_camera_draw_request* requ
     put16(camera, angle(3.14159265359F - request->yaw));
     put16(camera + 2, angle(request->pitch));
     put16(camera + 4, angle(request->roll));
-    put16(camera + 0x38, 0);
-    real(camera + 0x30, 0);
+    if (!request->retain_native_effects) {
+        put16(camera + 0x38, 0);
+        real(camera + 0x30, 0);
+    }
     /* The new camera can occupy a different regional visibility cell. Use
        its own plane culling, not the old camera's authored visibility bitset. */
     put16(camera + 0x34, 0xFFFFU);
@@ -371,6 +375,12 @@ int CAMERA_ENTRY(uint8_t* ram, size_t bytes, const dkr_camera_draw_request* requ
         real(CAMERA_gPerspectiveMatrixF + i * 4, 0);
     real(CAMERA_gPerspectiveMatrixF, y / (4.F / 3.F));
     real(CAMERA_gPerspectiveMatrixF + 20, y);
+    /* Row-vector projection, clip.w = -z. RT64 scales the entire first
+       column for the display aspect, including this off-axis term. */
+    if (!isfinite(request->horizontal_slope) || fabsf(request->horizontal_slope) > .05F)
+        dkr_camera_fault("camera eye offset");
+    if (request->horizontal_slope != 0)
+        real(CAMERA_gPerspectiveMatrixF + 32, -request->horizontal_slope * y / (4.F / 3.F));
     real(CAMERA_gPerspectiveMatrixF + 40, (n + f) / (n - f));
     real(CAMERA_gPerspectiveMatrixF + 44, -1);
     real(CAMERA_gPerspectiveMatrixF + 56, 2 * n * f / (n - f));
@@ -395,7 +405,8 @@ int CAMERA_ENTRY(uint8_t* ram, size_t bytes, const dkr_camera_draw_request* requ
         dkr_camera_fault("camera canvas");
     drawing.cover = fmaxf(1, request->aspect / (4.F / 3.F));
     const float canvas = request->aspect * (read32(CAMERA_gViewportLayout) == 1 && !request->full_screen ? 2.F : 1.F);
-    const float cull_scale = fmaxf(1, tanf(request->fov * 0.5F) * canvas * 1.1F / 1.3F);
+    const float half_width = tanf(request->fov * 0.5F) * canvas + fabsf(request->horizontal_slope);
+    const float cull_scale = fmaxf(1, half_width * 1.1F / 1.3F);
     for (unsigned i = 0; i < 4; ++i) {
         const uint32_t p = CAMERA_D_800DC8AC + side_offsets[i];
         uint32_t bits = read32(p);

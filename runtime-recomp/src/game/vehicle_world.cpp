@@ -1,6 +1,9 @@
 #include "vehicle_world.hpp"
+#include "vehicle_camera_scope.hpp"
 #include "guest_call_context.hpp"
 #include "netplay/eight_racer_block.h"
+#include "netplay/session_links/menu_control.hpp"
+#include "netplay/session_chat/race_faces.hpp"
 #include "online_presentation/local_pass.hpp"
 #include "vehicle_symbols.hpp"
 #include "legacy_character_menu.hpp"
@@ -320,9 +323,11 @@ bool World::menu(std::span<std::uint8_t> ram, recomp_context& ctx, unsigned even
         sound(0xeb);
     else if (confirm)
         sound(0xef);
+    const auto vacancies = players_ == 8 ? dkr::runtime::netplay::links::menu_control::vacant_seats : 0U;
     bool done = true;
     for (unsigned p = 0; p < players_; ++p)
-        done &= ready_[p];
+        if (!(vacancies & (1U << p)))
+            done &= ready_[p];
     if (done) {
         for (unsigned p = 0; p < MaxPlayers; ++p)
             committed_[p] = active_[p] ? selected_[p] : 0;
@@ -436,7 +441,7 @@ std::uint32_t World::render_begin(std::span<std::uint8_t> ram, std::uint32_t obj
     if (!in_tracks_ || !g.get(s.tracks_mode) || g.get(object + 0x48, 2) != 1)
         return 0;
     const auto racer = g.get(object + 0x64);
-    if (!racer || g.get(racer + 0x1d6, 1) != 0)
+    if (!racer || !draws_car(g.get(racer + 0x1d6, 1), g.get(racer + 0x1d7, 1)))
         return 0;
     const auto player = slot(ram, object, racer), selected = choice(player);
     if (!selected)
@@ -522,7 +527,7 @@ void World::advance_wheels(std::span<std::uint8_t> ram, std::uint32_t object, fl
     if (!in_tracks_ || !g.get(s.tracks_mode) || g.get(object + 0x48, 2) != 1)
         return;
     const auto racer = g.get(object + 0x64);
-    if (!racer || g.get(racer + 0x1d6, 1) != 0)
+    if (!racer || !draws_car(g.get(racer + 0x1d6, 1), g.get(racer + 0x1d7, 1)))
         return;
     auto player = slot(ram, object, racer);
     // update_player_racer saves the human port in gCurrentPlayerIndex, then
@@ -758,6 +763,8 @@ void World::draw(std::span<std::uint8_t> ram, recomp_context& ctx, const GamePay
         const unsigned down = rows ? p / 4 * 62 : 0;
         const float centre = column * (float(rows ? p % 4 : p) + .5F);
         const float centre_y = rows ? 128.F + float(down) : 173.F;
+        if (players_ == 8 && dkr::runtime::netplay::links::menu_control::confirmed_picker)
+            dkr::faces::vehicle_badges[p] = {centre + span * .5F - 160.F, centre_y - span * .5F + 5.F - 120.F, true};
         const unsigned status_y = rows ? 108 + down : 135, name_y = rows ? 150 + down : 211;
         const std::string status_tag = rows ? "P" + std::to_string(p + 1) + "  " : "";
         const unsigned tag = players_ == 1 ? 4 : p;
@@ -859,18 +866,28 @@ void World::draw(std::span<std::uint8_t> ram, recomp_context& ctx, const GamePay
 extern "C" void dkr_native_road_wheel_scope(std::uint8_t* ram, std::size_t bytes, const dkr_road_wheel_call* call) {
     namespace wheels = dkr::runtime::vehicles::lighting::road_wheels;
     static thread_local wheels::Scope scope;
+    static thread_local wheels::StockMount mount;
     if (!ram || !call)
         return;
     const std::span<std::uint8_t> memory{ram, bytes};
     try {
+        if (dkr::runtime::vehicles::CameraCars::handle(memory, call->event, call->object))
+            return;
         if (call->event == 200) {
             const wheels::Memory g(memory);
             const bool custom = wheels::custom_header(g.get(call->object + 0x2c, 2));
+            mount.begin(memory, call->object, custom || call->custom_car != 0);
             scope.begin(memory, call->object, custom, call->custom_car != 0,
                         {call->intensity, call->inverse_view, call->viewport_layout});
-        } else if (call->event == 201)
+        } else if (call->event == 201) {
+            mount.leave(memory, call->object);
             scope.end(call->object);
-        else if (call->event == 202) {
+        } else if (call->event == 202) {
+            if (mount.enter(memory, call->object, call->sprite)) {
+                static std::atomic<unsigned> repairs{0};
+                if (repairs.fetch_add(1, std::memory_order_relaxed) < 4)
+                    std::fprintf(stderr, "[graphics][road-wheels] restored collapsed lateral mount for draw\n");
+            }
             if (const auto sample = scope.wheel_begin(memory, call->object, call->holder, call->sprite, call->flags)) {
                 static std::atomic<unsigned> reports{0};
                 if (reports.fetch_add(1, std::memory_order_relaxed) < 24)
@@ -880,9 +897,12 @@ extern "C" void dkr_native_road_wheel_scope(std::uint8_t* ram, std::size_t bytes
                         sample->wheel, sample->ordinal, sample->sample.exposure, sample->sample.ambient,
                         sample->sample.diffuse, unsigned(sample->sample.fast()));
             }
-        } else if (call->event == 203)
+        } else if (call->event == 203) {
+            mount.leave(memory, call->object);
             scope.wheel_end(memory, call->object);
+        }
     } catch (const std::exception& error) {
+        dkr::runtime::vehicles::CameraCars::reject();
         scope.reset();
         static std::atomic<unsigned> failures{0};
         if (failures.fetch_add(1, std::memory_order_relaxed) < 8)

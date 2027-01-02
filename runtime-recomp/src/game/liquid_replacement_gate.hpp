@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -30,12 +31,19 @@ using SelectionPtr = std::shared_ptr<const Selection>;
 struct Cache {
     std::uint64_t epoch = 1, evictions = 0, era = 0;
     bool overflow = false;
+    std::weak_ptr<const Selection> active;
 };
 struct Publication {
     SelectionPtr selection;
     std::uint64_t frame = 0;
 };
+struct WaterPins {
+    std::weak_ptr<const Selection> selection;
+    std::unordered_set<std::uint64_t> keys;
+    std::uint64_t bytes = 0, epoch = 0;
+};
 struct Registry {
+    std::unordered_map<const void*, WaterPins> pins;
     std::mutex mutex;
     std::unordered_map<const void*, Cache> caches;
     std::unordered_map<const void*, Publication> workloads;
@@ -54,6 +62,7 @@ inline Cache& cache_locked(Registry& r, const void* map) {
 inline void forget(const void* map) {
     auto& r = registry();
     std::scoped_lock lock(r.mutex);
+    r.pins.erase(map);
     r.caches.erase(map);
     for (auto i = r.workloads.begin(); i != r.workloads.end();)
         if (i->second.selection && i->second.selection->map == map)
@@ -157,6 +166,9 @@ inline void publish(const void* workload, std::uint64_t frame, SelectionPtr sele
         cache_locked(r, selection->map).overflow = true;
         return;
     }
+    auto& cache = cache_locked(r, selection->map);
+    if (selection->era == cache.era)
+        cache.active = selection;
     r.workloads.insert_or_assign(workload, Publication{std::move(selection), frame});
 }
 inline Publication& current_workload() {
@@ -178,7 +190,90 @@ class WorkloadScope {
     }
     WorkloadScope(const WorkloadScope&) = delete;
 };
+// Register the scene before queueing its first upload. The upload worker can
+// finish before the display list publishes its first workload.
+inline void activate(const SelectionPtr& selection) {
+    if (!selection)
+        return;
+    auto& r = registry();
+    std::scoped_lock lock(r.mutex);
+    auto& cache = cache_locked(r, selection->map);
+    if (cache.era == selection->era)
+        cache.active = selection;
+}
+inline SelectionPtr active_selection(const void* map) {
+    auto& r = registry();
+    std::scoped_lock lock(r.mutex);
+    const auto it = r.caches.find(map);
+    return it == r.caches.end() ? SelectionPtr{} : it->second.active.lock();
+}
+template <class Map> void prefer_animation(Map& map) {
+    // Called with the texture map locked, immediately before eviction. Use the
+    // cache's own references so prefetch can survive the gap between frames,
+    // even when the unused list is drained entirely on a shared-memory GPU.
+    auto& r = registry();
+    std::scoped_lock lock(r.mutex);
+    auto& cache = cache_locked(r, &map);
+    const auto selected = cache.active.lock();
+    auto& pins = r.pins[&map];
+    if (pins.selection.lock() != selected || !selected) {
+        for (auto key : pins.keys) {
+            const auto it = map.loadedTextureMap.find(key);
+            if (it != map.loadedTextureMap.end())
+                map.decrementReference(it->second.texture);
+        }
+        pins = {};
+        pins.selection = selected;
+    }
+    if (!selected || selected->era != cache.era || pins.epoch == cache.epoch)
+        return;
+    pins.epoch = cache.epoch;
+    // Bound additional live references. Never change the configured pool size.
+    const auto limit = std::min<std::uint64_t>(128ULL << 20, map.maxTexturePoolSize / 4);
+    for (const auto& group : selected->groups) {
+        if (!group.complete)
+            continue;
+        for (const auto& member : group.members) {
+            const auto key = map.hashFromRelativePath(member.layer, member.path);
+            if (pins.keys.count(key))
+                continue;
+            const auto it = map.loadedTextureMap.find(key);
+            if (it == map.loadedTextureMap.end())
+                continue;
+            auto* texture = it->second.texture;
+            // Preloads are permanent and have no reverse reference entry.
+            if (!texture || !map.loadedTextureReverseMap.count(texture) || pins.bytes >= limit ||
+                texture->memorySize > limit - pins.bytes)
+                continue;
+            pins.keys.insert(key);
+            map.incrementReference(texture);
+            pins.bytes += texture->memorySize;
+        }
+    }
+}
+
+// Keep a recently used HD sprite between animation cycles without growing
+// the maximum retention window or holding extra entries under pressure.
+constexpr std::uint64_t animation_age(std::uint64_t normal, std::uint64_t maximum, bool replaced, bool pressure) {
+    return replaced && !pressure ? std::max(normal, std::min<std::uint64_t>(96, maximum)) : normal;
+}
+
+// Tile metadata must come from the same frame snapshot as the descriptor.
+template <class Texture, class Tile>
+inline void sample(const Texture& native, const Texture* hd, Tile& tile, bool& replaced, bool& mips, bool& generated,
+                   bool& shifted, bool half) {
+    const auto& texture = hd ? *hd : native;
+    replaced = hd != nullptr;
+    shifted = replaced && half;
+    mips = texture.mipmaps > 1;
+    generated = texture.generatedMipmaps;
+    tile.tcScale = {hd && native.width ? float(hd->width) / float(native.width) : 1.F,
+                    hd && native.height ? float(hd->height) / float(native.height) : 1.F};
+    tile.textureDimensions = {float(texture.width), float(texture.height), float(std::max(texture.mipmaps, 1U))};
+}
+
 struct Frame {
+    std::vector<bool> shifted;
     std::unordered_set<std::uint64_t> blocked;
     SelectionPtr selection;
     const void* map = nullptr;
@@ -200,8 +295,8 @@ void capture(const void* renderer, Map& map, Replacements& replacements, Version
     const auto epoch = at == r.caches.end() ? 0 : at->second.epoch;
     const auto era = at == r.caches.end() ? 0 : at->second.era;
     const bool overflow = at != r.caches.end() && at->second.overflow;
-    if (frame.map != &map || frame.selection != selected || frame.epoch != epoch || frame.era != era ||
-        frame.source_version != global || frame.overflow != overflow) {
+    const bool reset = frame.map != &map || frame.selection != selected || frame.era != era;
+    if (reset || frame.epoch != epoch || frame.source_version != global || frame.overflow != overflow) {
         frame.map = &map;
         frame.selection = selected;
         frame.epoch = epoch;
@@ -213,11 +308,10 @@ void capture(const void* renderer, Map& map, Replacements& replacements, Version
         if (selected && selected->map == &map.replacementMap) {
             frame.force_native |= selected->force_native;
             for (const auto& group : selected->groups) {
-                bool ready = group.complete && selected->era == era;
-                for (const auto& member : group.members)
-                    if (member.path.empty() || !map.replacementMap.getFromRelativePath(member.layer, member.path))
-                        ready = false;
-                if (!ready)
+                // The descriptor already holds the best available replacement
+                // (including the pack's streamed mip). A missing sibling must
+                // never switch a valid texture back to native for this draw.
+                if (!group.complete || selected->era != era)
                     for (const auto& member : group.members)
                         frame.blocked.insert(member.hash);
             }
@@ -225,6 +319,8 @@ void capture(const void* renderer, Map& map, Replacements& replacements, Version
         ++frame.descriptor_version;
     }
     global = frame.descriptor_version;
+    if (!frame.force_native && frame.blocked.empty())
+        return;
     for (const auto& [hash, index] : map.hashMap)
         if (index < replacements.size() && index < versions.size() &&
             (frame.force_native || frame.blocked.find(hash) != frame.blocked.end())) {

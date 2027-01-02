@@ -1,4 +1,5 @@
 #include "library_ui/surface_policy.hpp"
+#include "library_ui/policy.hpp"
 #include "library_ui/rom_browser.hpp"
 #include "temporary_directory.hpp"
 #include <fstream>
@@ -42,7 +43,7 @@ PaddockType PaddockReading(float, bool, float) {
 std::string PaddockEllipsize(PaddockType, const std::string& text, float) {
     return text;
 }
-bool BeginPaddedModal(const char* name, ImGuiWindowFlags flags) {
+bool BeginPaddockModalWindow(const char* name, ImGuiWindowFlags flags) {
     return ImGui::BeginPopupModal(name, nullptr, flags);
 }
 bool BeginPaddedChild(const char* id, ImVec2 size, bool border, ImGuiWindowFlags flags, ImVec2 padding) {
@@ -233,8 +234,10 @@ void PinnedContentScrollCase(bool live, dkr::library_ui::SidebarInput mode) {
             ImGui::EndChild();
             if (initial)
                 ImGui::SetKeyboardFocusHere();
-            ImGui::Button("Start Casual Gameplay", {live ? 420.F : 200.F, 48});
+            ImGui::Button(play_action_label(live, false, false), {live ? 420.F : 200.F, 48});
             start = ImGui::GetItemID();
+            if (!live)
+                assert(start == ImGui::GetID(play_action_label(false, false, true)));
             LibraryNavigationPinnedAction(start);
             if (!live) {
                 ImGui::SameLine();
@@ -341,7 +344,7 @@ void NavigationInteractionCase(bool live, dkr::library_ui::SidebarInput mode) {
             ImGui::Button(label.c_str(), {240, 36});
         }
         if (open_modal) {
-            ImGui::OpenPopup("Modal");
+            LibraryOpenRailConfirmation(live, "Modal");
             open_modal = false;
         }
         ImGui::SetNextWindowSize({420, 200});
@@ -481,6 +484,37 @@ void NavigationInteractionCase(bool live, dkr::library_ui::SidebarInput mode) {
     frame();
     assert(!(io.BackendFlags & ImGuiBackendFlags_HasGamepad));
     navigation_connected = 1;
+    frame();
+    // Run both controller routes on the launcher and on the in-game overlay.
+    auto& nav = g_library_navigation[live ? 1 : 0];
+    for (int selected : {PageCount, PageCount + 1, SidebarToggle}) {
+        nav.selection = selected;
+        io.AddKeyEvent(ImGuiKey_GamepadFaceDown, true);
+        frame();
+        assert(!ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown));
+        io.AddKeyEvent(ImGuiKey_GamepadFaceDown, false);
+        frame();
+    }
+    nav.selection = PageCount;
+    open_modal = true;
+    frame();
+    assert(nav.confirm_popup != 0);
+    for (auto key : {ImGuiKey_GamepadFaceDown, ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space}) {
+        io.AddKeyEvent(key, true);
+        frame();
+        assert(!ImGui::IsKeyDown(key));
+        io.AddKeyEvent(key, false);
+        frame();
+    }
+    for (int i = 0; i < 26; ++i)
+        frame();
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown, true);
+    frame();
+    assert(ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown));
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown, false);
+    close_modal = true;
+    frame();
+    nav.selection = 0;
     frame();
     ImGui::DestroyContext();
 }

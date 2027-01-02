@@ -9,18 +9,32 @@
 #include "resident_music.hpp"
 #include "custom_records.hpp"
 #include "runtime_legacy_mods.hpp"
+#include "online_presentation/local_pass.hpp"
 #include "achievements.hpp"
+#include "player_activity.hpp"
 #include "time_trial/session.hpp"
 #include "vehicle_binding.hpp"
 #include "vehicle_world.hpp"
 #include "vehicle_lighting/road_wheels.h"
 #include "vehicle_lighting/road_wheels.hpp"
 #include <bit>
+#include "mods/magic_code_library.hpp"
+#include "session_content/policy.hpp"
+#include <cstdlib>
+#include <optional>
+#include <utility>
+#include <string_view>
 #include "mods/magic_code_package.hpp"
 #include "atomic_snapshot.hpp"
 #include "custom_tracks.hpp"
 #include "runtime_netplay.hpp"
 #include "game_payload.hpp"
+#if DKR_RUNTIME_HAS_RT64
+#include "character_stage_symbols.hpp"
+#include "display_settings/policy.hpp"
+#include "revision_addresses.hpp"
+#include "runtime_enhancements.hpp"
+#endif
 #include "mods/legacy_runtime_assets.hpp"
 #include "mods/legacy_runtime_io.hpp"
 #include "mods/legacy_track_menu_adapter.hpp"
@@ -29,6 +43,7 @@
 #include "mods/legacy_character_menu_render.hpp"
 #include "mods/legacy_character_stage.hpp"
 #include "mods/legacy_character_presentation.hpp"
+#include "mods/offline_top_four.hpp"
 #include "mods/legacy_heap_policy.hpp"
 #include "mods/legacy_asset_capacity.hpp"
 #include "mods/legacy_model_safety.hpp"
@@ -71,9 +86,16 @@ struct CharacterState {
     // exclusive; re-entrancy must not deadlock the native sidecar lock.
     std::recursive_mutex mutex;
     mods::CharacterRoster roster;
+    // Offline result presentation only. Simulation and spawn/voice lookup
+    // must continue to use the active scene roster.
+    std::optional<mods::CharacterRoster> results;
+    const mods::CharacterRoster& result_roster() const {
+        return results ? *results : roster;
+    }
     mods::CharacterAiState ai;
     std::unique_ptr<mods::CharacterMenuAdapter> selector;
     mods::CharacterStage stage;
+    mods::CharacterStageWideScene stage_scene;
     mods::CharacterMenuRenderer hints;
     mods::CharacterPresentation presentation;
     bool menu_active = false;
@@ -635,6 +657,8 @@ extern "C" void dkr_legacy_character_event(std::uint8_t* rdram, recomp_context* 
     try {
         std::lock_guard lock(state->mutex);
         const auto original = ctx->r4;
+        if (event == 1 || event == 2)
+            state->results.reset();
         if (event == 0 && state->stage.redirect_spawn({rdram, legacy::guest_memory_size()}, *ctx))
             return;
         dkr::mods::dispatch_character_event(state->roster, {rdram, legacy::guest_memory_size()}, *ctx, event,
@@ -699,7 +723,8 @@ extern "C" void dkr_legacy_character_ai_event(std::uint8_t* rdram, recomp_contex
         }
         std::lock_guard lock(state->mutex);
         dkr::mods::dispatch_character_ai_event(state->roster, state->ai, {rdram, legacy::guest_memory_size()}, *ctx,
-                                               event, std::span<const std::uint8_t>(pool.data(), count), random);
+                                               event, std::span<const std::uint8_t>(pool.data(), count), random,
+                                               legacy::frozen_courses() ? nullptr : &state->results);
         if (event == 1)
             for (unsigned i = 0; i < 8; ++i)
                 legacy::prepare_presentation(*state, rdram, *ctx, i, true);
@@ -715,6 +740,85 @@ extern "C" void dkr_legacy_character_ai_event(std::uint8_t* rdram, recomp_contex
         legacy::fail(e.what());
     }
 }
+namespace {
+bool local_character_stage() {
+    using namespace dkr::runtime;
+    return !legacy::private_world && !legacy::frozen_online_resources() &&
+           dkr::session_content::running_active.load() && !dkr::session_content::running_online.load() &&
+           dkr::session_content::running_enabled.load() && !time_trial::active() && !netplay::session().active();
+}
+} // namespace
+
+extern "C" void dkr_character_stage_scene(std::uint8_t* rdram, recomp_context* ctx, unsigned event) {
+#if DKR_RUNTIME_HAS_RT64
+    using namespace dkr::runtime;
+    if (legacy::private_world)
+        return;
+    const auto state = legacy::characters.load();
+    if (!state || !state->menu_active || !state->selector || state->selector->entries().size() != 3)
+        return;
+    auto& scene = state->stage_scene;
+    const std::span memory{rdram, legacy::guest_memory_size()};
+    if (event != 1) {
+        // Render return restores guest state before menu input. The label
+        // callback may consume this pair once, until mode_menu returns.
+        state->stage.restore_wide(memory, scene);
+        if (event != 2)
+            scene.labels.reset();
+        if (event == 0)
+            scene.armed = dkr::mods::mixed_stage_bounds(scene.bounds) && local_character_stage();
+        return;
+    }
+    if (!scene.armed)
+        return;
+    scene.armed = false;
+    const auto* payload = active_payload();
+    const bool offline = local_character_stage();
+    if (!payload || !payload->stage_camera || !offline ||
+        (payload->revision != rom::Revision::UsV77 && payload->revision != rom::Revision::UsV80) ||
+        !enhancements::modern_presentation_enabled() || !enhancements::fit_to_window_enabled() ||
+        !dkr::display::active_wide_16_9.load())
+        return;
+    const auto settings = dkr::display::published.load();
+    if (settings->stereo.mode != dkr::display::StereoMode::Off)
+        return;
+    // A forced aspect describes the fitted world, independent of the
+    // output letterbox. Match-window uses the renderer's physical dimensions.
+    const auto ratio = dkr::display::Ratios[unsigned(dkr::display::normalise(*settings).aspect)];
+    const unsigned width = ratio.numerator ? unsigned(ratio.numerator) : dkr::display::output_width.load();
+    const unsigned height = ratio.denominator ? unsigned(ratio.denominator) : dkr::display::output_height.load();
+    const auto& a = revision_addresses::current();
+    const auto word = [&](std::uint32_t address) {
+        return MEM_W(0, static_cast<gpr>(static_cast<std::int32_t>(address)));
+    };
+    constexpr int menu_mode = 1, character_select = 3;
+    if (word(a.GameMode) != menu_mode || word(a.CurrentMenuId) != character_select || word(a.MenuDelay) != 0 ||
+        word(a.ViewportLayout) != 0 || word(a.ActiveCameraId) != 0 || (word(a.ScreenViewports + 0x30) & 1))
+        return;
+    GuestCallContext active(*ctx);
+    payload->stage_camera(rdram, active.get()); // Includes the native cutscene camera bank.
+    const auto& matrices = character_stage_symbols::for_revision(payload->revision == rom::Revision::UsV80);
+    try {
+        scene.armed = true;
+        const dkr::mods::CharacterStageWideTrialInput input{true, offline, dkr::mods::mixed_stage_bounds(scene.bounds),
+                                                            width, height};
+        if (state->stage.present_wide(memory, scene, input, matrices, std::uint32_t(active->r2)) && !scene.logged) {
+            std::fprintf(stderr, "[legacy][stage] 16:9 mixed layout active, scaled heights %.2f %.2f %.2f\n",
+                         scene.bounds[0].top - scene.bounds[0].bottom, scene.bounds[1].top - scene.bounds[1].bottom,
+                         scene.bounds[2].top - scene.bounds[2].bottom);
+            scene.logged = true;
+        }
+    } catch (const dkr::mods::Error&) {
+        // A bad optional transform must leave the entire original stage in place.
+        scene.armed = false;
+    }
+#else
+    (void)rdram;
+    (void)ctx;
+    (void)event;
+#endif
+}
+
 extern "C" int dkr_legacy_character_menu(std::uint8_t* rdram, recomp_context* ctx, unsigned event,
                                          const std::uint32_t* fields) {
     using namespace dkr::runtime;
@@ -770,6 +874,13 @@ extern "C" int dkr_legacy_character_menu(std::uint8_t* rdram, recomp_context* ct
             }
             state->stage.initialize({rdram, legacy::guest_memory_size()}, retail, *ctx, stage,
                                     state->selector->entries());
+            if (state->selector->entries().size() == 3 && local_character_stage()) {
+                try {
+                    state->stage.measure_wide({rdram, legacy::guest_memory_size()}, state->stage_scene);
+                } catch (const dkr::mods::Error&) {
+                    state->stage_scene = {};
+                }
+            }
             state->menu_active = true;
             const auto active = legacy::session.load();
             std::vector<std::uint32_t> samples;
@@ -791,9 +902,14 @@ extern "C" int dkr_legacy_character_menu(std::uint8_t* rdram, recomp_context* ct
                 p->menu_texture_draw, p->menu_font,         p->menu_colour,       p->menu_background,
                 p->menu_text,         p->menu_render_reset, p->menu_text_width,   p->menu_view_matrix,
                 p->menu_projection};
-            state->stage.label_anchors({rdram, legacy::guest_memory_size()}, view);
+            const auto frame = std::exchange(state->stage_scene.labels, std::nullopt);
+            if (frame) {
+                std::copy(frame->label_anchors.begin(), frame->label_anchors.end(), view.label_anchors.begin());
+            } else {
+                state->stage.label_anchors({rdram, legacy::guest_memory_size()}, view);
+            }
             state->hints.draw_hint({rdram, legacy::guest_memory_size()}, retail, *ctx, draw, state->selector->entries(),
-                                   view);
+                                   view, frame ? &*frame : nullptr);
         } else if (event == 6) {
             dkr::mods::CharacterMenuView view;
             {
@@ -810,6 +926,8 @@ extern "C" int dkr_legacy_character_menu(std::uint8_t* rdram, recomp_context* ct
             if (state->selector->custom(player))
                 ctx->r2 = static_cast<gpr>(-1);
         } else if (event == 3) {
+            state->stage.restore_wide({rdram, legacy::guest_memory_size()}, state->stage_scene);
+            state->stage_scene = {};
             state->menu_active = false;
             state->stage.release({rdram, legacy::guest_memory_size()}, *ctx, stage);
         } else if (event == 8) {
@@ -1131,11 +1249,12 @@ extern "C" std::uint32_t dkr_legacy_character_portrait_lookup(std::uint8_t* rdra
         std::lock_guard lock(state->mutex);
         const auto racer = (racer_base - base) / 0x18;
         legacy::prepare_presentation(*state, rdram, *ctx, racer, false);
-        const auto cell = state->presentation.portrait(state->roster, state->selector->entries(), racer);
+        const auto cell = state->presentation.portrait(state->result_roster(), state->selector->entries(), racer);
         if (cell && !state->portrait_logged[racer]) {
             const auto& entries = state->selector->entries();
-            const auto found = std::find_if(entries.begin(), entries.end(),
-                                            [&](const auto& c) { return c.id == state->roster.active(racer); });
+            const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto& c) {
+                return c.id == state->result_roster().active(racer);
+            });
             if (found != entries.end())
                 std::fprintf(
                     stderr, "[legacy][portrait] P%u %s: %s, private texture %u\n", racer + 1, found->name.c_str(),
@@ -1170,6 +1289,62 @@ extern "C" unsigned dkr_legacy_character_race_sound(std::uint8_t* rdram, recomp_
         legacy::fail(e.what());
     }
 }
+// Normal US v77 or v80 CPU only. The registry supplies hud_element_render from the
+// same payload. No mod can supply a draw address or request a roster lookup.
+extern "C" void dkr_offline_top_four(std::uint8_t* ram, recomp_context* ctx, std::uint32_t viewer,
+                                     const dkr_top_four_symbols* symbols, dkr_race_hud_draw draw) {
+    using namespace dkr::runtime;
+    static const bool enabled = [] {
+        const char* value = std::getenv("DKR_OFFLINE_TOP_FOUR");
+        return value && std::string_view(value) == "1";
+    }();
+    if (!enabled || !ram || !ctx || !symbols || !draw)
+        return;
+    const auto offline = [] {
+        return !legacy::private_world && !legacy::frozen_online_resources() && !time_trial::active() &&
+               dkr::session_content::running_active.load() && !dkr::session_content::running_online.load() &&
+               dkr::session_content::running_enabled.load() && !netplay::session().active();
+    };
+    if (!offline())
+        return;
+    const auto launch = legacy::prepared_launch();
+    const auto* payload = active_payload();
+    const auto session = legacy::session.load();
+    const auto owner = legacy::characters.load();
+    // begin_prepared deliberately leaves launch empty for a completely stock race.
+    const bool stock = !launch && !session && !owner;
+    if (!payload || (!stock && (!launch || !launch->content_enabled || launch->session != session)))
+        return;
+    const bool us80 = payload->revision == rom::Revision::UsV80;
+    if ((!us80 && payload->revision != rom::Revision::UsV77) || symbols->revision != (us80 ? 80U : 77U))
+        return;
+    // A selected Top Four code owns its own layout. Never paint over it.
+    if (launch && launch->code && std::ranges::any_of(launch->code->ordered, [](const auto& package) {
+            return !package || package->systems.contains("top-four-portraits");
+        }))
+        return;
+
+    // Retain the session for the whole draw, including suspended texture loads.
+    const auto current = [&] {
+        return offline() && legacy::characters.load() == owner && legacy::session.load() == session &&
+               legacy::prepared_launch() == launch && active_payload() == payload;
+    };
+    try {
+        std::optional<dkr::mods::top_four::Participants> participants;
+        if (owner)
+            participants.emplace(
+                dkr::mods::top_four::Participants{owner->mutex, owner->roster, owner->selector, owner->presentation});
+        const auto& lists = display_list_symbols::for_revision(us80);
+        dkr::mods::top_four::draw({ram, legacy::guest_memory_size()}, *ctx, viewer, *symbols,
+                                  {lists.current_commands, lists.lists}, participants ? &*participants : nullptr,
+                                  current, draw);
+    } catch (const ultramodern::thread_terminated&) {
+        throw;
+    } catch (const std::exception& e) {
+        legacy::fail(e.what());
+    }
+}
+
 extern "C" void dkr_legacy_character_hud_bind(std::uint8_t* rdram, recomp_context* ctx, std::uint32_t hud,
                                               std::uint32_t racer) {
     using namespace dkr::runtime;
@@ -1182,8 +1357,14 @@ extern "C" void dkr_legacy_character_hud_bind(std::uint8_t* rdram, recomp_contex
         dkr::mods::CharacterMenuMemory guest({rdram, legacy::guest_memory_size()}, fields);
         // Explicit Adventure slots remain human; AI uses its participant
         // index, never the shared signed -1 player sentinel.
-        const auto player =
-            racer < 4 ? racer : dkr::mods::character_presentation_slot(guest.read(racer, 2), guest.read(racer + 2, 1));
+        // The personal camera swaps the local human with P1 while drawing.
+        // A hub's explicit slot and an AI's participant index are already canonical.
+        auto player = racer;
+        if (racer >= 4) {
+            const auto owner = guest.read(racer, 2);
+            player = dkr::mods::character_presentation_slot(
+                owner < 8 ? online_presentation::simulated_player(owner) : owner, guest.read(racer + 2, 1));
+        }
         std::lock_guard lock(state->mutex);
         legacy::prepare_presentation(*state, rdram, *ctx, player, false);
         state->presentation.bind_hud(std::uint32_t(ctx->r29), hud, state->roster, state->selector->entries(), player);
@@ -1245,7 +1426,7 @@ extern "C" unsigned dkr_legacy_character_cinematic_id(std::uint8_t* rdram, recom
     try {
         std::lock_guard lock(state->mutex);
         legacy::prepare_presentation(*state, rdram, *ctx, racer, false);
-        return state->presentation.cinematic_id(state->roster, state->selector->entries(), racer, native_id);
+        return state->presentation.cinematic_id(state->result_roster(), state->selector->entries(), racer, native_id);
     } catch (const std::exception& e) {
         legacy::fail(e.what());
     }
@@ -1997,6 +2178,8 @@ extern "C" void dkr_achievements_observe(std::uint8_t* ram, unsigned revision) n
         const auto assets = legacy::session.load();
         sample.custom = sample.level >= 65 || legacy::owns_level(sample.level) ||
                         (assets && !assets->current_content().empty()) || !legacy::selected_trophy().empty();
+        if (!time_trial::watching())
+            dkr::play_stats::observe(sample, 0, false);
         achievements::submit(sample);
     } catch (...) {
         std::fprintf(stderr, "[achievements] Read-only observer unavailable at this boundary\n");

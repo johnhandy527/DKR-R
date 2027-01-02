@@ -17,6 +17,19 @@ void party_approve_swap(const void* s, unsigned port, MemberId incoming) {
     if (h->host && h->running && port < RacingPorts && incoming)
         h->approved_swap = {{port, incoming}};
 }
+bool party_choose_return(const void* session, const ReturnOffer& shown, bool after_race) {
+    auto link = party_link(session);
+    std::scoped_lock lock(link->mutex);
+    const auto& offer = link->recovery;
+    if (!link->enabled || !link->running || link->host || link->stopping || !link->local_watching() ||
+        !offer.current(link->party.snapshot()) || offer.choice || link->requested_recovery.choice ||
+        offer.port != shown.port || offer.lease != shown.lease || offer.generation != shown.generation ||
+        offer.epoch != shown.epoch || (after_race && !offer.race))
+        return false;
+    link->requested_recovery = offer;
+    link->requested_recovery.choice = after_race ? 2 : 1;
+    return true;
+}
 void party_cancel_swap(const void* s) {
     auto h = party_link(s);
     std::scoped_lock lock(h->mutex);
@@ -134,6 +147,8 @@ bool PartyLink::participant(MemberId id) const {
     return m && m->connected && (m->host || m->role == Role::Racer);
 }
 void PartyLink::reset_connection() {
+    departed.fill(0);
+    returns = {};
     host_routes_only = false;
     coordinator = false;
     links.reset();
@@ -160,9 +175,10 @@ void PartyLink::reset_connection() {
     status.clear();
     swap_requests.clear();
     requested_swap.reset();
+    recovery = requested_recovery = {};
     approved_swap.reset();
     cancel_swap = false;
-    maximum_racers = 4;
+    maximum_racers = RacingPorts;
     allow_spectators = true;
     ping_window = {};
     ping_token = 0;
@@ -183,14 +199,18 @@ bool PartyLink::enqueue(LinkOutgoing p) {
                 old = std::move(p);
                 return true;
             }
-    // An unsent live batch is disposable too. Every final sample remains in
-    // the exact repair history. Commands and historical repairs never merge.
+    // A live batch carries at most eight samples. After a stalled relay,
+    // replacing [n..n+7] with [n+1..n+8] can drop the very input blocking
+    // every peer. Protect one leading batch and coalesce the moving tail.
+    // Commands and the independent historical repair lane never merge.
     if (lane == 2 && p.kind == LinkKind::Runtime && p.bytes.size() > 21 &&
         std::equal(p.bytes.begin(), p.bytes.begin() + 5, std::array<std::uint8_t, 5>{'D', 'P', 'R', 2, 19}.begin())) {
+        bool protected_head = false;
         dkr::online_stability::LiveInputs next;
         if (dkr::online_stability::decode_live_inputs(std::span(p.bytes).subspan(21), next))
             for (auto& old : outgoing[2]) {
-                if (old.target != p.target || old.kind != p.kind || old.bytes.size() <= 21 || old.bytes[4] != 19)
+                if (old.target != p.target || old.kind != p.kind || old.bytes.size() <= 21 ||
+                    !std::equal(p.bytes.begin(), p.bytes.begin() + 13, old.bytes.begin()))
                     continue;
                 dkr::online_stability::LiveInputs prior;
                 if (!dkr::online_stability::decode_live_inputs(std::span(old.bytes).subspan(21), prior) ||
@@ -198,6 +218,11 @@ bool PartyLink::enqueue(LinkOutgoing p) {
                     prior.lease != next.lease ||
                     std::uint64_t(next.first) + next.count < std::uint64_t(prior.first) + prior.count)
                     continue;
+                if (!protected_head && next.first > prior.first && outgoing[2].size() < QueuePackets &&
+                    p.bytes.size() <= QueueBytes - outgoing_bytes) {
+                    protected_head = true;
+                    continue;
+                }
                 if (p.bytes.size() > QueueBytes - (outgoing_bytes - old.bytes.size()))
                     return false;
                 outgoing_bytes = outgoing_bytes - old.bytes.size() + p.bytes.size();
@@ -274,8 +299,8 @@ void request_party_host(const void* session, bool enabled) {
 LinkView party_link_view(const void* session) {
     auto p = party_link(session);
     std::scoped_lock lock(p->mutex);
-    return {p->enabled,          p->host,  p->admitted, p->running, p->stopping, p->local,
-            p->party.snapshot(), p->ready, p->status,   p->camera,  p->target,   p->swap_requests};
+    return {p->enabled, p->host,   p->admitted, p->running, p->stopping,      p->local,   p->party.snapshot(),
+            p->ready,   p->status, p->camera,   p->target,  p->swap_requests, p->recovery};
 }
 bool party_enabled(const void* session) {
     auto p = party_link(session);

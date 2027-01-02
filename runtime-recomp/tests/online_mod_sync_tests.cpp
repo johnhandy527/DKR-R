@@ -1,12 +1,15 @@
 #include "online_mod_sync.hpp"
+#include "online_library_sync.hpp"
 #include "online_mod_runtime.hpp"
 #include "online_game_pak.hpp"
+#include "legacy_character_artifact.hpp"
 #include <json/json.hpp>
 #include <deque>
 #include <iostream>
 #include <chrono>
 #include <fstream>
 #include <source_location>
+#include <cstdlib>
 using namespace dkr::mods;
 using namespace dkr::mods::online;
 namespace {
@@ -18,6 +21,8 @@ void check(bool value, const std::source_location& site = std::source_location::
 }
 struct Hub {
     std::mutex mutex;
+    Bytes manifest_reply;
+    unsigned payload_requests = 0;
     bool hosting = false, game_active = false;
     unsigned host_slot = 0;
     std::optional<SyncOffer> offer;
@@ -69,6 +74,21 @@ class Link : public SyncLink {
         const auto to = host ? static_cast<unsigned>(target) : hub_.host_slot;
         if (to >= 4 || hub_.packets[to].size() >= 32)
             return false;
+        if (!host && op.operation == Operation::PayloadRequest)
+            ++hub_.payload_requests;
+        if (!host && op.operation == Operation::ManifestRequest && !hub_.manifest_reply.empty()) {
+            const auto& bytes = hub_.manifest_reply;
+            if (op.total != bytes.size() || op.offset >= bytes.size() || bytes.size() > chunk_budget())
+                return false;
+            Message response{Operation::ManifestChunk,
+                             op.manifest,
+                             op.payload,
+                             op.offset,
+                             op.total,
+                             Bytes(bytes.begin() + op.offset, bytes.end())};
+            hub_.packets[slot_].push_back({hub_.host_slot, 0, encode_message(response)});
+            return true;
+        }
         if (!host && op.operation == Operation::Progress)
             ++hub_.progress_reports[slot_];
         if (!host && op.operation == Operation::Consent && !hub_.consent_dropped[slot_]) {
@@ -164,7 +184,7 @@ void promote(ModSync& sync, const SyncSettings& settings) {
 int main(int argc, char** argv) {
     if (argc != 3 && argc != 4) {
         std::cerr
-            << "Supply a private original ROM, packaged worker, and optionally an older worker. No game is started.\n";
+            << "Supply a private original ROM, packaged worker, and optionally a worker without online preparation. No game is started.\n";
         return 2;
     }
     std::filesystem::path root;
@@ -191,6 +211,42 @@ int main(int argc, char** argv) {
         write_new_file(lab / "header.bin", header);
         const auto before = sha256(pack_track_lab(lab));
         Hub hub;
+        {
+            // A live viewer need never be observed in Lobby. Exercise the
+            // production worker thread and all normal verification gates.
+            struct LiveViewer : Link {
+                using Link::Link;
+                SyncNetworkView view() const override {
+                    auto network = Link::view();
+                    network.lobby = false;
+                    return network;
+                }
+            };
+            for (int scenario = 0; scenario < 3; ++scenario) {
+                Hub live;
+                live.admitted[1] = true;
+                live.game_active = true;
+                live.hosting = true;
+                LiveViewer link(live, 1);
+                ModSync client(link);
+                SyncSettings opts{
+                    root / ("viewer-" + std::to_string(scenario)), utf8_path(argv[2]), {utf8_path(argv[1])}};
+                if (scenario == 1)
+                    opts.official_manifest = std::string(64, 'a');
+                if (scenario == 2)
+                    live.offer = SyncOffer{std::string(64, 'b'), 512};
+                check(client.watch_client(opts, [](auto, std::stop_token) -> std::shared_ptr<const RuntimeResources> {
+                    throw Error("No viewer content has been requested.");
+                }));
+                auto status = wait(client, scenario ? SyncPhase::Failed : SyncPhase::Verified, std::chrono::seconds(3));
+                if (scenario == 0)
+                    check(!status.manifest && !status.runtime && status.error.empty());
+                else if (scenario == 1)
+                    check(status.error == "The official room did not supply its selected content.");
+                else
+                    check(status.error == "Lobby admission preceded complete local mod preparation.");
+            }
+        }
         {
             // Real sessions can reject settings before offering any mods.
             // Keep that rejection (and its one-click sync offer) intact rather
@@ -234,6 +290,21 @@ int main(int argc, char** argv) {
                     [](const auto& path) { return dkr::runtime::rom::inspect(path); },
                     [&](const auto& path) { return RuntimeResources::prepare(profile, path, stop); });
             };
+            if (const char* folder = std::getenv("DKR_TEST_LARGE_LOBBY")) {
+                std::vector<std::filesystem::path> tracks;
+                for (const auto& file : std::filesystem::directory_iterator(utf8_path(folder)))
+                    if (file.is_directory() && file.path().extension() == ".dkrmap")
+                        tracks.push_back(file.path());
+                Hub large;
+                Link source(large, 0);
+                ModSync session(source);
+                check(session.prepare_host(settings(4), root / "missing-legacy", tracks, revision, true, proof));
+                const auto ready = wait(session, SyncPhase::HostReady, std::chrono::seconds(90));
+                check(ready.profile && ready.runtime && ready.total > 256ULL * MiB &&
+                      ready.manifest->payloads.size() == tracks.size());
+                std::cout << "Host ready with " << tracks.size() << " courses, " << ready.total << " bytes.\n";
+                session.cancel();
+            }
             check(!host.prepare_host(settings(0), root / "missing-legacy", {lab}, revision, true, {}));
             check(host.prepare_host(settings(0), root / "missing-legacy", {lab}, revision, true, proof));
             const auto ready = wait(host, SyncPhase::HostReady);
@@ -244,8 +315,16 @@ int main(int argc, char** argv) {
                 hub.hosting = true;
             }
             check(a.watch_client(settings(1), proof));
-            check(b.watch_client(settings(2), proof));
-            check(c.watch_client(settings(3), proof));
+            const auto missing = [&](unsigned slot) {
+                auto cfg = settings(slot);
+                cfg.player_hosted = true;
+                cfg.library = [](const Manifest& offer, const auto&, const auto&, std::stop_token stop, const auto&) {
+                    library::check_results(offer, {library::NoMatch}, stop);
+                };
+                return cfg;
+            };
+            check(b.watch_client(missing(2), proof));
+            check(c.watch_client(missing(3), proof));
             wait(a, SyncPhase::Review);
             wait(b, SyncPhase::Review);
             wait(c, SyncPhase::Review);
@@ -253,9 +332,25 @@ int main(int argc, char** argv) {
                 std::lock_guard lock(hub.mutex);
                 check(hub.payload_bytes[1] == 0 && hub.payload_bytes[2] == 0 && hub.payload_bytes[3] == 0);
             }
-            a.consent(true);
-            b.consent(false);
+            b.consent(true);
             c.consent(true);
+            for (auto* peer : {&b, &c}) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!peer->snapshot().host_files && std::chrono::steady_clock::now() < until)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                const auto pending = peer->snapshot();
+                check(pending.host_files && pending.host_files->size() == 1 && pending.host_files->contains(before));
+                peer->consent(true);
+                peer->consent_host_files("stale", true);
+                check(peer->snapshot().phase == SyncPhase::Review);
+            }
+            {
+                std::lock_guard lock(hub.mutex);
+                check(hub.payload_bytes[2] == 0 && hub.payload_bytes[3] == 0);
+            }
+            b.consent_host_files(ready.offer, false);
+            c.consent_host_files(ready.offer, true);
+            a.consent(true);
             const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
             bool observed_progress = false;
             while (std::chrono::steady_clock::now() < until && !observed_progress) {
@@ -270,11 +365,11 @@ int main(int argc, char** argv) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             check(observed_progress);
-            const auto first = wait_kept(a), third = wait_kept(c);
+            const auto first = wait_kept(a), third = wait(c, SyncPhase::Verified);
             check(first.profile && first.runtime && third.profile && third.runtime);
             check(first.profile->digest == ready.profile->digest && third.profile->digest == ready.profile->digest);
             check(first.kept_offline && first.keep_error.empty());
-            check(!third.kept_offline && !third.keep_error.empty() && read_file(root / "offline-3", 16) == Bytes{7});
+            check(!third.kept_offline && third.keep_error.empty() && read_file(root / "offline-3", 16) == Bytes{7});
             check(std::filesystem::exists(root / "offline-tracks-1"));
             {
                 std::lock_guard lock(hub.mutex);
@@ -362,23 +457,27 @@ int main(int argc, char** argv) {
         }
         if (argc == 4) {
             Hub stale;
-            Link host_link(stale, 0), client_link(stale, 1);
-            ModSync host(host_link), client(client_link);
+            Link client_link(stale, 1);
+            ModSync client(client_link);
             const auto imported = utf8_path(argv[1]);
             const auto revision = std::string(asset_revision(dkr::runtime::rom::inspect(imported).revision));
             RuntimePreparation proof = [&](auto profile,
                                            std::stop_token stop) -> std::shared_ptr<const RuntimeResources> {
                 return RuntimeResources::prepare(profile, imported, stop);
             };
-            check(host.prepare_host({root / "stale-host", utf8_path(argv[2]), {imported}}, root / "missing-legacy",
-                                    {lab}, revision, true, proof));
-            const auto ready = wait(host, SyncPhase::HostReady);
-            {
-                std::lock_guard lock(stale.mutex);
-                stale.offer =
-                    SyncOffer{identity(*ready.manifest), static_cast<std::uint32_t>(encode(*ready.manifest).size())};
-                stale.hosting = true;
-            }
+            // TrackLab is prepared in process. Only a delta offer requires the
+            // worker capability check. A rejected worker must precede any payload request.
+            Manifest offer;
+            offer.revision = revision;
+            const auto hash = sha256(header);
+            const auto id = sha256(Bytes{1});
+            offer.payloads.push_back({PayloadKind::Xdelta, hash, revision, header.size(), "Example"});
+            const auto artifact = sha256(Bytes{2});
+            offer.content.push_back({Kind::Character, id, "Example", hash, artifact, id, CharacterAdapterVersion});
+            stale.manifest_reply = encode(offer);
+            check(stale.manifest_reply.size() <= client_link.chunk_budget());
+            stale.offer = SyncOffer{identity(offer), static_cast<std::uint32_t>(stale.manifest_reply.size())};
+            stale.hosting = true;
             check(client.watch_client({root / "stale-client", utf8_path(argv[3]), {imported}}, proof));
             wait(client, SyncPhase::Review);
             client.consent(true);
@@ -387,7 +486,8 @@ int main(int argc, char** argv) {
                   failure.error.find("entire new release") != std::string::npos);
             {
                 std::lock_guard lock(stale.mutex);
-                check(stale.payload_bytes[1] == 0 && !stale.admitted[1] && stale.leave_calls[1] == 1);
+                check(stale.payload_requests == 0 && stale.payload_bytes[1] == 0 && !stale.admitted[1] &&
+                      stale.leave_calls[1] == 1);
             }
         }
         std::filesystem::remove_all(private_storage_path(root));

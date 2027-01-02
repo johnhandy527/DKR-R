@@ -1,4 +1,21 @@
 #include "probe_bridge.h"
+#include "netplay/session_chat/race_faces.hpp"
+#if DKR_PROBE_REVISION == 77
+#define DKR_MAP_OBSERVE dkr_map_observe_77
+#else
+#define DKR_MAP_OBSERVE dkr_map_observe_80
+#endif
+extern "C" void DKR_MAP_OBSERVE(unsigned port, float x, float y, int local, int grouped) {
+    auto& map = dkr::faces::observations;
+    if (port >= dkr::faces::Slots || !std::isfinite(x) || !std::isfinite(y) || std::abs(x) >= 250 ||
+        std::abs(y) >= 140 || (map.personal && !local))
+        return;
+    if (local && !map.personal)
+        map = {};
+    map.personal = local != 0;
+    map.grouped = grouped != 0;
+    map.dots[port] = {x, y, true};
+}
 #include "steering_wheel_policy.hpp"
 #include "widescreen_policy.hpp"
 #include "revision_addresses.hpp"

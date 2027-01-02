@@ -5,13 +5,16 @@
 #include "probe_eight.h"
 #include "probe_audio.h"
 #include "online_stability/ram_mirror.hpp"
+#include "online_stability/camera_page.hpp"
 #include "online_stability/written_image.hpp"
 #include "eight_humans/policy.hpp"
+#include "netplay/jointventure_policy.hpp"
 #include "eight_humans_symbols.hpp"
 #include "recomp.h"
 #include "guest_call_context.hpp"
 #include "netplay/experimental_performance.hpp"
 #include "online_presentation/local_pass.hpp"
+#include "online_presentation/taj_dialogue.hpp"
 #include "online_view_policy.hpp"
 #include "netplay/experimental_draw_events.h"
 #include "revision_addresses.hpp"
@@ -152,6 +155,9 @@ extern "C" void DKR_EIGHT_NAME(setup)(uint8_t* rdram, recomp_context* ctx) {
         return;
     const auto humans = static_cast<std::uint32_t>(MEM_W(0, block(kHumans)));
     MEM_W(0, block(kActive)) = 0;
+    // A JOINTVENTURE Adventure level sets itself up (probe_jointventure.cpp).
+    if (dkr_probe_jv_setup_begin(rdram, ctx))
+        return;
     if (humans <= kRetailPlayers || humans > kHumanRacers)
         return;
     const auto& s = guest_symbols();
@@ -180,6 +186,8 @@ extern "C" void DKR_EIGHT_NAME(setup)(uint8_t* rdram, recomp_context* ctx) {
 
 // obj_init_racer returns: entry playerIndex 4..7 stays a human player.
 extern "C" void DKR_EIGHT_NAME(racer_init)(uint8_t* rdram, uint32_t object, uint32_t entry) {
+    if (dkr_probe_jv_racer_init(rdram, object, entry))
+        return;
     if (!active(rdram) || !guest_pointer(entry, 0x10))
         return;
     const auto player = static_cast<std::int16_t>(MEM_H(0x0E, guest(entry)));
@@ -191,6 +199,8 @@ extern "C" void DKR_EIGHT_NAME(racer_init)(uint8_t* rdram, uint32_t object, uint
 
 // get_player_selected_vehicle entry (a0 = player).
 extern "C" int DKR_EIGHT_NAME(vehicle)(uint8_t* rdram, recomp_context* ctx) {
+    if (dkr_probe_jv_vehicle(rdram, ctx))
+        return 1;
     if (!active(rdram))
         return 0;
     // Players 5 to 8 chose on the track setup screen; in a cup, which has no
@@ -208,6 +218,9 @@ extern "C" int DKR_EIGHT_NAME(vehicle)(uint8_t* rdram, recomp_context* ctx) {
 // input_* entry (a0 = player): players 5..8 read the block's pads. Returns 1
 // with v0 set, 2 with a0 set to the raw stick, 0 for the retail body.
 extern "C" int DKR_EIGHT_NAME(input)(uint8_t* rdram, recomp_context* ctx, unsigned kind) {
+    // JOINTVENTURE's Adventure: Settings slot -> port (the lead changes by place).
+    if (const int mapped = dkr_probe_jv_input(rdram, ctx, kind); mapped >= 0)
+        return mapped;
     const auto player = static_cast<std::int32_t>(ctx->r4);
     if (!active(rdram) || player < static_cast<std::int32_t>(kRetailPlayers) ||
         player >= static_cast<std::int32_t>(kHumanRacers))
@@ -281,14 +294,24 @@ using dkr::runtime::netplay::experimental::performance::Stage;
 constexpr std::size_t kRamBytes = 0x00800000U;
 constexpr unsigned kCursors = 4; // Gfx**, Mtx**, Vertex**, Triangle**
 struct LocalPass {
+    dkr::runtime::online_presentation::TajDialogue dialogue;
+    unsigned physical = 8;
+    bool observer = false;
     bool armed = false, nested = false, ready = false, timing = false;
+    bool maximum_detail = false, split = false;
     std::chrono::steady_clock::time_point started{};
     std::optional<dkr::runtime::GuestCallContext> entry;
     std::uint32_t holders[kCursors]{}, begin[kCursors]{}, canonical[kCursors]{}, local[kCursors]{};
     std::uint32_t local_list = 0; // Start of the local list in the other slot.
     std::uint32_t general[2]{};   // The rest of the tick's hud_render_general list range.
     unsigned canonical_draws = 0;
+    // Observations at render entry, and whether the canonical render ran past
+    // the observation budget (then the suffix is collected from render entry).
+    unsigned entry_draws = 0;
+    bool canonical_overflowed = false;
+    std::uint32_t overflow_reported_level = ~0U;
     std::vector<std::uint8_t> s0, s1, image, presented;
+    bool separate_entry = false;
     // Incremental snapshots (TrackedRam write-watch generations): each buffer
     // keeps its own stamp and only pages written since then are copied.
     dkr::online_stability::RamSource* source = nullptr;
@@ -365,11 +388,28 @@ void snapshot(std::uint8_t* rdram, std::vector<std::uint8_t>& buffer, dkr::onlin
 }
 // guest RAM := buffer, writing only pages written since the buffer's stamp.
 void restore_snapshot(std::uint8_t* rdram, const std::vector<std::uint8_t>& buffer,
-                      const dkr::online_stability::MirrorStamp& stamp) {
+                      const dkr::online_stability::MirrorStamp& stamp, const dkr::online_stability::MirrorStamp& live) {
     if (incremental(rdram) && stamp.source)
-        pass.source->rewind(std::span<const std::uint8_t>(buffer.data(), buffer.size()), stamp);
+        pass.source->rewind_capture(std::span<const std::uint8_t>(buffer.data(), buffer.size()), stamp, live);
     else
         std::memcpy(rdram, buffer.data(), buffer.size());
+}
+
+// S0 is consumed before the local render. The unpublished image can hold
+// it, so capturing the local view only copies changes within this pass.
+// A second render must preserve any ready picture until its replacement fits.
+void capture_entry(std::uint8_t* rdram) {
+    pass.separate_entry = pass.ready;
+    if (pass.separate_entry)
+        snapshot(rdram, pass.s0, pass.s0_stamp, kRamBytes);
+    else
+        snapshot(rdram, pass.image, pass.image_stamp, kRamBytes);
+}
+void restore_entry(std::uint8_t* rdram) {
+    if (pass.separate_entry)
+        restore_snapshot(rdram, pass.s0, pass.s0_stamp, pass.s1_stamp);
+    else
+        restore_snapshot(rdram, pass.image, pass.image_stamp, pass.s1_stamp);
 }
 void lap(unsigned slot) {
     const auto now = std::chrono::steady_clock::now();
@@ -393,9 +433,25 @@ void swap_words(std::uint8_t* rdram, std::uint32_t a, std::uint32_t b, std::uint
 }
 bool local_pass_eligible(std::uint8_t* rdram, unsigned port) {
     namespace view = dkr::runtime::online_view;
-    if (!dkr::runtime::online_presentation::presentation_tick.load(std::memory_order_relaxed) ||
-        (view::requested_layout.load(std::memory_order_relaxed) != view::Layout::MyRacer && !active(rdram)) ||
-        port >= kHumanRacers)
+    pass.split = false;
+    // Use the private redraw for both layouts. The canonical picture omits
+    // scenery and must never be substituted for a split-screen request.
+    if (const unsigned jv_scene = dkr_probe_jv_scene(rdram)) {
+        namespace jv = dkr::runtime::netplay::jointventure;
+        const auto& s = guest_symbols();
+        const auto layout = static_cast<std::int32_t>(symbol_word(rdram, s.scene_viewports));
+        const auto ports = symbol_word(rdram, s.racers_by_port);
+        const auto seated = jv::counts(static_cast<jv::Scene>(jv_scene), dkr_probe_jv_humans(rdram)).humans;
+        const bool cutscene = MEM_BU(0, guest(s.cutscene_camera)) != 0;
+        pass.split = dkr::runtime::online_presentation::adventure_split(
+            view::requested_layout.load(std::memory_order_relaxed) == view::Layout::SplitScreen, cutscene, seated,
+            layout);
+        return dkr::runtime::online_presentation::presentation_tick.load(std::memory_order_relaxed) &&
+               static_cast<std::int32_t>(symbol_word(rdram, s.game_mode)) == kGameModeInGame && layout >= 1 &&
+               layout <= 3 && (cutscene ? port < kRetailPlayers : port < seated) &&
+               guest_pointer(ports, kHumanRacers * 4);
+    }
+    if (!dkr::runtime::online_presentation::presentation_tick.load(std::memory_order_relaxed) || port >= kHumanRacers)
         return false;
     // With 5 to 8 racers the own view is the only one: the guest's four
     // viewports cannot show them all (online_view::Session::own_view_only).
@@ -405,10 +461,14 @@ bool local_pass_eligible(std::uint8_t* rdram, unsigned port) {
     const int race_type = guest_pointer(header, 0x4D) ? static_cast<int>(MEM_BU(0x4C, guest(header))) : -1;
     const auto layout = static_cast<std::int32_t>(symbol_word(rdram, s.scene_viewports));
     const auto ports = symbol_word(rdram, s.racers_by_port);
-    return static_cast<std::int32_t>(symbol_word(rdram, s.game_mode)) == kGameModeInGame &&
-           race_type == kRaceTypeDefault && layout >= 1 && layout <= 3 &&
-           (humans ? port < humans : static_cast<std::int32_t>(port) <= layout) &&
-           guest_pointer(ports, kHumanRacers * 4) && MEM_BU(0, guest(s.cutscene_camera)) == 0;
+    if (static_cast<std::int32_t>(symbol_word(rdram, s.game_mode)) != kGameModeInGame ||
+        !dkr::runtime::online_presentation::playable_view(race_type, port, layout, humans) ||
+        !guest_pointer(ports, kHumanRacers * 4) || MEM_BU(0, guest(s.cutscene_camera)) != 0)
+        return false;
+    pass.split = !humans && view::requested_layout.load(std::memory_order_relaxed) == view::Layout::SplitScreen;
+    if (pass.split)
+        return !dkr_probe_full_detail_active() && MEM_B(0x49, guest(header)) != -1;
+    return racer_data(rdram, symbol_word(rdram, ports + port * 4)) != 0;
 }
 void read_cursors(std::uint8_t* rdram, std::uint32_t out[kCursors]) {
     for (unsigned i = 0; i < kCursors; ++i)
@@ -454,7 +514,17 @@ void hud_as_single_player(std::uint8_t* rdram, unsigned port) {
         // (game_ui.c:1932); keep a finished one where retail hid it.
         if ((element == 12 || element == 13) && cx <= -200.0F)
             return;
-        MEM_W(kPosX, guest(entry)) = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(cx - x + bx));
+        float px = cx - x + bx;
+        if (element >= 29 && element <= 31) {
+            constexpr std::uint32_t kLapTarget = 0x1C;
+            const int stop = static_cast<std::int8_t>(MEM_B(kLapTarget, guest(entry)));
+            const int single = dkr::runtime::online_view::lap_stop(layout, port, element, stop);
+            if (single != stop) {
+                px = cx + float(single - stop);
+                MEM_B(kLapTarget, guest(entry)) = static_cast<std::int8_t>(single);
+            }
+        }
+        MEM_W(kPosX, guest(entry)) = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(px));
         MEM_W(kPosY, guest(entry)) = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(cy - y + by));
     };
     auto textured = [&](unsigned element) {
@@ -488,6 +558,11 @@ void hud_as_single_player(std::uint8_t* rdram, unsigned port) {
                 move(unsigned(element), left ? x_left - 80 : x_right + 80, top ? y + 60 : y - 48);
         }
     }
+    // Split arena initialization applies its own absolute portrait and
+    // counter offsets. Restore both halves of each widget together without
+    // touching the racer's live score, sprite animation or weapon state.
+    const auto level = symbol_word(rdram, s.level_header);
+    const int type = guest_pointer(level, 0x4D) ? MEM_BU(0x4C, guest(level)) : -1;
     // Sizes and sprites (hud_init_element, game_ui.c:520-556): multiplayer
     // swaps in small number/separator sprites, scales most elements by 0.75
     // (HUD_ASSET_54 by 0.6), and 3-4P uses small LAP/GO/WRONG WAY/FINISH
@@ -495,6 +570,10 @@ void hud_as_single_player(std::uint8_t* rdram, unsigned port) {
     constexpr std::uint32_t kScale = 0x08;
     for (unsigned element = 0; element < kElements; ++element) {
         const auto entry = hud + element * kElement, base = s.hud_base + element * kElement;
+        if (dkr::runtime::online_presentation::restore_challenge_anchor(type, element)) {
+            MEM_W(kPosX, guest(entry)) = MEM_W(kPosX, guest(base));
+            MEM_W(kPosY, guest(entry)) = MEM_W(kPosY, guest(base));
+        }
         const auto base_sprite = static_cast<std::int16_t>(MEM_H(kSprite, guest(base)));
         const auto sprite = static_cast<std::int16_t>(MEM_H(kSprite, guest(entry)));
         const float base_scale = guest_float(rdram, base + kScale), scale = guest_float(rdram, entry + kScale);
@@ -538,7 +617,17 @@ struct BankedHud {
     std::array<std::uint32_t, kElements * kElementBytes / 4> elements{};
 };
 BankedHud banked_hud;
-void load_banked_hud(std::uint8_t* rdram, unsigned port) {
+// A late camera attachment must not restart the local countdown animation.
+// Only the private presentation bank is changed. A fresh race still plays GO.
+void seed_running_hud(BankedHud& bank, int first_lap_ticks, int counted_lap) {
+    if (first_lap_ticks < 0 || first_lap_ticks > 36000 || counted_lap < 0 || counted_lap > 5 ||
+        (counted_lap == 0 && first_lap_ticks < 180))
+        return;
+    constexpr unsigned start_go = 12, start_ready = 13, x = 0x0C;
+    for (auto element : {start_go, start_ready})
+        bank.elements[(element * BankedHud::kElementBytes + x) / 4] = std::bit_cast<std::uint32_t>(-200.0F);
+}
+void load_banked_hud(std::uint8_t* rdram, unsigned port, std::uint32_t local) {
     const auto& s = guest_symbols();
     const auto hud = symbol_word(rdram, s.player_hud);
     const auto race = static_cast<std::uint32_t>(MEM_W(0, block(kRaces)));
@@ -550,6 +639,9 @@ void load_banked_hud(std::uint8_t* rdram, unsigned port) {
         banked_hud.port = port;
         for (std::uint32_t w = 0; w < banked_hud.elements.size(); ++w)
             banked_hud.elements[w] = static_cast<std::uint32_t>(MEM_W(w * 4, guest(s.hud_base)));
+        namespace jv = dkr::runtime::netplay::jointventure;
+        if (local && dkr_probe_jv_scene(rdram) == static_cast<unsigned>(jv::Scene::Race))
+            seed_running_hud(banked_hud, MEM_W(0x128, guest(local)), MEM_B(0x194, guest(local)));
     }
     for (std::uint32_t w = 0; w < banked_hud.elements.size(); ++w)
         MEM_W(w * 4, guest(hud)) = static_cast<std::int32_t>(banked_hud.elements[w]);
@@ -563,6 +655,41 @@ void store_banked_hud(std::uint8_t* rdram) {
         for (std::uint32_t w = 0; w < banked_hud.elements.size(); ++w)
             banked_hud.elements[w] = static_cast<std::uint32_t>(MEM_W(w * 4, guest(hud)));
 }
+// The hub counter shares the top left with Taj's menu (bottom edge 124).
+// Move only its four Y coordinates during the visitor's local camera draw.
+// Restore the original words before caching any HUD for players 5 through 8.
+struct TajCounter {
+    static constexpr std::uint32_t icon = 19 * 0x20, y = 0x10;
+    std::uint32_t first = 0;
+    std::array<std::int32_t, 4> saved{};
+
+    void place(std::uint8_t* rdram) {
+        const auto& menu = pass.dialogue;
+        if (!menu.head || pass.observer || pass.split || pass.physical >= 8 ||
+            menu.visitor != static_cast<int>(pass.physical) || menu.visitor != dkr_probe_jv_taj_port(rdram) ||
+            !menu.open(rdram, menu.table, 1) || menu.read(rdram, menu.table + menu.window_size + 0x24) != menu.head)
+            return;
+        const auto hud = symbol_word(rdram, guest_symbols().player_hud);
+        if (!guest_pointer(hud, BankedHud::kElements * BankedHud::kElementBytes))
+            return;
+        first = hud + icon + y;
+        for (unsigned i = 0; i < saved.size(); ++i) {
+            const auto address = first + i * 0x20;
+            saved[i] = MEM_W(0, guest(address));
+            // The balloon sprite uses a centred, upward Y axis. The multiplier
+            // and both digits are textures with a downward axis.
+            const float moved = std::bit_cast<float>(saved[i]) + (i == 0 ? -124.0F : 124.0F);
+            MEM_W(0, guest(address)) = std::bit_cast<std::int32_t>(moved);
+        }
+    }
+
+    void restore(std::uint8_t* rdram) const {
+        if (first)
+            for (unsigned i = 0; i < saved.size(); ++i)
+                MEM_W(0, guest(first + i * 0x20)) = saved[i];
+    }
+};
+
 void face_local_racer(std::uint8_t* rdram, unsigned port) {
     const auto& s = guest_symbols();
     if (port >= kRetailPlayers) {
@@ -574,6 +701,11 @@ void face_local_racer(std::uint8_t* rdram, unsigned port) {
             MEM_W(w, guest(s.cameras + 4 * kCameraWords * 4)) = MEM_W(bank + 0x44 + w, block(0));
         }
         MEM_B(0, guest(s.zoom_levels)) = static_cast<std::int8_t>(MEM_W(bank + 0x88, block(0)));
+        // A banked camera's cameraSegmentID (camera.h 0x34) is not kept up to
+        // date, and render_scene culls the level by the segment it names: hubs
+        // then lost whole blocks of walls and floor (black areas). -1 makes
+        // render_scene keep every segment the view frustum allows.
+        MEM_H(0x34, guest(s.cameras)) = -1;
         const auto ports = symbol_word(rdram, s.racers_by_port);
         swap_words(rdram, ports, ports + port * 4, 4);
         const auto local = racer_data(rdram, symbol_word(rdram, ports));
@@ -582,8 +714,9 @@ void face_local_racer(std::uint8_t* rdram, unsigned port) {
             MEM_H(0, guest(local)) = 0;
             MEM_H(0, guest(first)) = static_cast<std::int16_t>(port);
         }
-        load_banked_hud(rdram, port);
+        load_banked_hud(rdram, port, local);
         MEM_W(0, guest(s.scene_viewports)) = 0;
+        dkr_probe_jv_presentation(rdram, port);
         return;
     }
     if (port) {
@@ -612,6 +745,7 @@ void face_local_racer(std::uint8_t* rdram, unsigned port) {
     // (1P racer LOD table, no 4-viewport draw-distance halving, skydome,
     // weather and lens flare, fancy shading).
     MEM_W(0, guest(s.scene_viewports)) = 0;
+    dkr_probe_jv_presentation(rdram, port);
 }
 // The display-list, matrix, vertex and triangle heaps of the other frame
 // slot. That slot holds the previous frame, which has already been copied
@@ -638,9 +772,25 @@ extern "C" void dkr_probe_local_pass_bind(void* source) {
     pass.source = static_cast<dkr::online_stability::RamSource*>(source);
     pass.s0_stamp = pass.s1_stamp = pass.image_stamp = pass.presented_stamp = {};
 }
-extern "C" void dkr_probe_local_pass_reset(void) {
+extern "C" void dkr_probe_local_taj_choice(const uint8_t* ram, uint32_t table_address, unsigned port) {
+    if (!pass.nested)
+        pass.dialogue.remember(ram, pass.dialogue.read(ram, table_address), port);
+}
+extern "C" void dkr_probe_local_dialogue(const uint8_t* ram, uint32_t holder, int leaving) {
+    if (pass.nested || pass.dialogue.visitor < 0)
+        return;
+    if (leaving)
+        pass.dialogue.finish(ram);
+    else
+        pass.dialogue.begin(ram, holder, dkr_probe_jv_taj_port(ram));
+}
+extern "C" void dkr_probe_local_pass_reset(int observer) {
+    pass.dialogue = {};
+    pass.observer = observer != 0;
+    pass.physical = dkr::runtime::online_presentation::local_port.load(std::memory_order_relaxed);
     pass.ready = false;
     // A pass that stopped on a fault never reached its own end.
+    dkr::runtime::online_presentation::drawing_split_sky = false;
     pass.nested = false;
     dkr::runtime::online_presentation::drawing_port.store(dkr::runtime::online_presentation::kNoPass,
                                                           std::memory_order_relaxed);
@@ -648,8 +798,13 @@ extern "C" void dkr_probe_local_pass_reset(void) {
 extern "C" int dkr_probe_local_pass_ready(void) {
     return pass.ready ? 1 : 0;
 }
+extern "C" int dkr_probe_local_pass_detail(void) {
+    // Honour local detail during a private split draw as well. Canonical
+    // rendering remains governed by the negotiated room rule.
+    return pass.nested && pass.maximum_detail;
+}
 extern "C" int dkr_probe_local_pass_viewer(void) {
-    return pass.nested ? static_cast<int>(pass.port) : -1;
+    return pass.nested && !pass.split ? static_cast<int>(pass.port) : -1;
 }
 // Before the driver's draw capture: observations of the presented frame are
 // the local pass's (render entry state + local render) followed by whatever
@@ -669,8 +824,12 @@ extern "C" int dkr_probe_local_pass_compose_events(void) {
     dkr_probe_draw_append(pass.suffix.data(), unsigned(pass.suffix.size()));
     return 1;
 }
-extern "C" const uint8_t* dkr_probe_local_pass_image(const uint8_t* ram, size_t bytes) {
-    if (!pass.ready || bytes < kRamBytes)
+extern "C" const uint8_t* dkr_probe_local_pass_image(const uint8_t* ram, size_t bytes, uint32_t root) {
+    if (bytes < kRamBytes || (!pass.ready && !pass.dialogue.last))
+        return nullptr;
+    const auto end = pass.dialogue.read(ram, guest_symbols().display_lists + 8U);
+    const auto& menu = pass.dialogue;
+    if (!pass.ready && !menu.hide(pass.physical, pass.observer, root, end))
         return nullptr;
     dkr::runtime::netplay::experimental::performance::Scope timing(Stage::OwnViewCompose);
     auto* out = [&] {
@@ -690,15 +849,21 @@ extern "C" const uint8_t* dkr_probe_local_pass_image(const uint8_t* ram, size_t 
             const auto written = pass.source->versions();
             const bool followed = pass.composed.attach({pass.presented.data(), bytes}, pass.page);
             const auto pages = pass.composed.versions().size();
-            if (followed && kept && before.source && before.generation && before.source == after.source &&
-                before.length == bytes && after.length == bytes && before.generation < after.generation &&
-                written.size() >= pages) {
+            const bool partial = followed && kept && before.source && before.generation &&
+                                 before.source == after.source && before.length == bytes && after.length == bytes &&
+                                 before.generation < after.generation && written.size() >= pages;
+            if (partial) {
                 for (std::size_t i = 0; i < pages; ++i)
                     if (written[i] > before.generation)
                         pass.composed.wrote(i);
             } else
                 pass.composed.wrote_all();
             for (const auto i : pass.presented_dirty) {
+                // A partial snapshot may already have restored this page.
+                // It also marked the pages newer than the last snapshot.
+                // Fall back to restoring every overlay if tracking changed.
+                if (partial && written[i] > before.generation)
+                    continue;
                 std::memcpy(pass.presented.data() + std::size_t(i) * pass.page, ram + std::size_t(i) * pass.page,
                             pass.page);
                 pass.composed.wrote(i);
@@ -711,18 +876,81 @@ extern "C" const uint8_t* dkr_probe_local_pass_image(const uint8_t* ram, size_t 
         pass.presented_dirty.clear();
         return pass.presented.data();
     }();
+    const auto touch = [&](std::uint32_t from, std::uint32_t to) {
+        if (pass.page)
+            for (std::uint32_t i = from / std::uint32_t(pass.page); i <= (to - 1) / std::uint32_t(pass.page); ++i)
+                pass.presented_dirty.push_back(i);
+    };
+    const auto omit_menu = [&] {
+        std::memset(out + (menu.first - menu.base), 0, menu.last - menu.first);
+        touch(menu.first - menu.base, menu.last - menu.base);
+    };
+    if (!pass.ready) {
+        // No private camera was rendered. Keep the ordinary root image except
+        // for this visitor's window. Never write through to the simulation.
+        omit_menu();
+        for (const auto i : pass.presented_dirty)
+            pass.composed.wrote(i);
+        return out;
+    }
     // Pages the local pass owns: the local image, plus every byte the rest of
     // the tick wrote after the canonical render (RAM differs from S1).
+    // The challenge HUD lazily creates sprites for the entire roster. The
+    // shared HUD runs later from a different allocator snapshot. Even if a
+    // slot number, size and tag match, its sprite commands may be unrelated.
+    // Keep local arena assets together. Retain the canonical task's command
+    // and geometry buffers, including its post-scene transitions.
+    const auto& symbols = guest_symbols();
+    const dkr_memory_view view{pass.image.data(), kRamBytes, unsigned(DKR_PROBE_REVISION)};
+    const auto read = [&](std::uint32_t p) { return dkr_memory_read(view, p, 4); };
+    const auto header = read(symbols.level_header);
+    std::size_t first = 0, last = 0, task = 0, task_end = 0;
+    if (!pass.split && dkr_memory_range(view, header, 0x4d, 4) &&
+        dkr::runtime::netplay::minigames::is_minigame(dkr_memory_read(view, header + 0x4c, 1))) {
+        const auto pool = dkr_memory_pools(view);
+        const auto slots = dkr_memory_pool(view, 0);
+        if (slots != DKR_MEMORY_ERROR) {
+            const auto base = read(pool + 8);
+            const auto table = base - 0x80000000U;
+            // Display-list storage is one allocation per task. Walk the
+            // occupied chain only while the list belongs to the pool.
+            std::uint32_t index = 0;
+            for (std::uint32_t n = 0; n < slots && index < slots; ++n) {
+                const auto slot = base + index * 20U;
+                const auto data = read(slot), size = read(slot + 4);
+                if (data <= pass.begin[0] && pass.begin[0] - data < size && dkr_memory_slot(view, 0, index) &&
+                    dkr_memory_read(view, slot + 8, 2)) {
+                    first = table + slots * 20U;
+                    last = table + read(pool + 12);
+                    task = data - 0x80000000U;
+                    task_end = task + size;
+                    break;
+                }
+                index = dkr_memory_read(view, slot + 12, 2);
+            }
+        }
+    }
     const auto overlay = [&](std::size_t at, std::size_t length) {
-        std::memcpy(out + at, pass.image.data() + at, length);
-        const auto* end = ram + at;
-        const auto* mid = pass.s1.data() + at;
-        constexpr std::size_t block = 64;
-        for (std::size_t b = 0; b < length; b += block)
-            if (std::memcmp(end + b, mid + b, block) != 0)
-                for (std::size_t c = b; c < b + block; ++c)
-                    if (end[c] != mid[c])
-                        out[at + c] = end[c];
+        if (last && at < last && at + length > first) {
+            const auto end = at + length;
+            while (at < end) {
+                const bool asset = at >= first && at < last && (at < task || at >= task_end);
+                const auto next = std::min(end, at < first      ? first
+                                                : at < task     ? task
+                                                : at < task_end ? task_end
+                                                : at < last     ? last
+                                                                : end);
+                if (asset)
+                    std::memcpy(out + at, pass.image.data() + at, next - at);
+                else
+                    dkr::online_stability::compose_camera_page(out + at, pass.image.data() + at, ram + at,
+                                                               pass.s1.data() + at, next - at);
+                at = next;
+            }
+            return;
+        }
+        dkr::online_stability::compose_camera_page(out + at, pass.image.data() + at, ram + at, pass.s1.data() + at,
+                                                   length);
     };
     if (pass.page) {
         for (const auto i : pass.local_pages) {
@@ -731,11 +959,6 @@ extern "C" const uint8_t* dkr_probe_local_pass_image(const uint8_t* ram, size_t 
         }
     } else
         overlay(0, kRamBytes);
-    const auto touch = [&](std::uint32_t from, std::uint32_t to) {
-        if (pass.page)
-            for (std::uint32_t i = from / std::uint32_t(pass.page); i <= (to - 1) / std::uint32_t(pass.page); ++i)
-                pass.presented_dirty.push_back(i);
-    };
     // Where the canonical world began: call the local list instead, then
     // no-ops up to where the canonical world ended, so the commands the rest
     // of the tick appended follow unchanged.
@@ -747,9 +970,23 @@ extern "C" const uint8_t* dkr_probe_local_pass_image(const uint8_t* ram, size_t 
         const std::uint32_t call[2] = {0x06000000U, pass.local_list}; // gSPDisplayList (G_DL, push)
         std::memcpy(out + from, call, 8);
     }
-    // The local list already has the 1P shared HUD; drop the multiplayer one.
-    if (pass.general[0] >= 0x80000000U && pass.general[1] > pass.general[0] &&
-        pass.general[1] - 0x80000000U <= kRamBytes && pass.general[1] - pass.general[0] < 0x40000U) {
+    // The root command suffix is owned entirely by the tick after render_scene.
+    // Byte equality with S1 cannot tell whether a command was rewritten with
+    // the same byte. Copy the actual live commands, including the validated
+    // full-sync and end-list words, without manufacturing any new commands.
+    const auto suffix = pass.canonical[0];
+    const bool complete = suffix >= 0x80000000U && end <= 0x80000000U + kRamBytes && end >= suffix &&
+                          end - suffix >= 16 && !((end | suffix) & 7U);
+    if (complete && (end <= pass.local_list || pass.local[0] + 8U <= suffix)) {
+        std::memcpy(out + to, ram + to, end - suffix);
+        touch(to, end - 0x80000000U);
+        if (menu.hide(pass.physical, pass.observer, suffix, end))
+            omit_menu();
+    }
+    // The shared HUD range can survive a tick that skips the HUD. Only
+    // suppress commands in the current root suffix before its terminator.
+    if (!pass.split && complete && pass.general[0] >= suffix && pass.general[1] > pass.general[0] &&
+        pass.general[1] <= end - 16U && pass.general[1] - pass.general[0] < 0x40000U) {
         std::memset(out + (pass.general[0] - 0x80000000U), 0, pass.general[1] - pass.general[0]);
         touch(pass.general[0] - 0x80000000U, pass.general[1] - 0x80000000U);
     }
@@ -758,6 +995,8 @@ extern "C" const uint8_t* dkr_probe_local_pass_image(const uint8_t* ram, size_t 
     // the middle of the screen. Keep their state commands, drop the fills.
     std::uint32_t divider = 0;
     for (const auto& e : pass.suffix) {
+        if (pass.split)
+            break; // Keep the real dividers in the split picture.
         if (e.kind == DKR_OWNED_ONLINE_DIVIDER_BEGIN) {
             divider = e.address;
             continue;
@@ -836,6 +1075,19 @@ extern "C" void DKR_EIGHT_NAME(render_begin)(uint8_t* rdram, recomp_context* ctx
         sample_world_load(rdram);
     }
     pass.port = dkr::runtime::online_presentation::local_port.load(std::memory_order_relaxed);
+    pass.physical = pass.port; // Before Settings slot and cutscene camera selection.
+    // JOINTVENTURE: the port's racer is the one in its Settings slot. During an
+    // in-level cutscene it shows that slot's viewport, or the lead's for racers
+    // 5 to 8, who have no canonical viewport (jointventure_policy.hpp).
+    if (const auto scene = dkr_probe_jv_scene(rdram)) {
+        pass.port = dkr_probe_jv_port_slot(rdram, pass.port);
+        if (MEM_BU(0, guest(guest_symbols().cutscene_camera)) != 0) {
+            namespace jv = dkr::runtime::netplay::jointventure;
+            // Door sequences author one lead camera. Secondary cameras may
+            // still be parked at their previous positions during the unlock.
+            pass.port = scene == unsigned(jv::Scene::Hub) ? 0U : jv::cutscene_view_slot(pass.port);
+        }
+    }
     pass.armed = local_pass_eligible(rdram, pass.port);
     if (!pass.reported && dkr::runtime::online_presentation::presentation_tick.load(std::memory_order_relaxed)) {
         pass.reported = true; // Diagnostics only: why the first presentable tick did or did not get a pass.
@@ -846,20 +1098,25 @@ extern "C" void DKR_EIGHT_NAME(render_begin)(uint8_t* rdram, recomp_context* ctx
             unsigned(dkr::runtime::online_view::requested_layout.load() == dkr::runtime::online_view::Layout::MyRacer),
             unsigned(pass.armed));
     }
-    if (!pass.armed)
-        return;
-    pass.entry.emplace(*ctx);
-    pass.holders[0] = static_cast<std::uint32_t>(ctx->r4);
-    pass.holders[1] = static_cast<std::uint32_t>(ctx->r5);
-    pass.holders[2] = static_cast<std::uint32_t>(ctx->r6);
-    pass.holders[3] = static_cast<std::uint32_t>(ctx->r7);
-    read_cursors(rdram, pass.begin);
-    pass.mark = std::chrono::steady_clock::now();
-    snapshot(rdram, pass.s0, pass.s0_stamp, kRamBytes);
-    lap(0);
-    save_natives(pass.draw0, pass.sim0);
-    dkr_probe_audio_guards_capture(pass.guards0);
-    lap(1);
+    if (pass.armed) {
+        pass.entry.emplace(*ctx);
+        pass.holders[0] = static_cast<std::uint32_t>(ctx->r4);
+        pass.holders[1] = static_cast<std::uint32_t>(ctx->r5);
+        pass.holders[2] = static_cast<std::uint32_t>(ctx->r6);
+        pass.holders[3] = static_cast<std::uint32_t>(ctx->r7);
+        read_cursors(rdram, pass.begin);
+        pass.mark = std::chrono::steady_clock::now();
+        capture_entry(rdram);
+        lap(0);
+        pass.entry_draws = dkr_probe_draw_now();
+        save_natives(pass.draw0, pass.sim0);
+        dkr_probe_audio_guards_capture(pass.guards0);
+        lap(1);
+    }
+    // After S0: the canonical render of a JOINTVENTURE hub or boss arena leaves
+    // out the decorative objects retail prunes in multiplayer; the local pass
+    // starts from S0 and draws them. The same on every peer, armed or not.
+    dkr_probe_jv_canonical_hide(rdram);
 }
 
 using GuestFunction = void (*)(uint8_t*, recomp_context*);
@@ -874,14 +1131,16 @@ extern "C" void DKR_EIGHT_NAME(render_end)(uint8_t* rdram, recomp_context*, Gues
         lap(2); // canonical render
         read_cursors(rdram, pass.canonical);
         pass.canonical_draws = dkr_probe_draw_now();
+        pass.canonical_overflowed = dkr_probe_draw_invalid() != 0;
         snapshot(rdram, pass.s1, pass.s1_stamp, kRamBytes);
         save_natives(pass.draw1, pass.sim1);
         dkr_probe_audio_guards_capture(pass.guards1);
-        restore_snapshot(rdram, pass.s0, pass.s0_stamp);
+        restore_entry(rdram);
         load_natives(pass.draw0, pass.sim0);
         dkr_probe_audio_guards_restore(pass.guards0);
         lap(3); // save S1 + restore S0
-        face_local_racer(rdram, pass.port);
+        if (!pass.split)
+            face_local_racer(rdram, pass.port);
         // Its own registers, odd float pointer included (guest_call_context.hpp).
         dkr::runtime::GuestCallContext local(pass.entry->context);
         // Retail render code reads uninitialised stack (func_80026430's spE8[2],
@@ -906,13 +1165,23 @@ extern "C" void DKR_EIGHT_NAME(render_end)(uint8_t* rdram, recomp_context*, Gues
                 MEM_W(0, guest(pass.holders[i])) = static_cast<std::int32_t>(heaps.base[i]);
         }
         if (fits) {
+            // A settings change applies to the next picture. The opaque and
+            // translucent draws must agree on the pose, shading and reflective UVs.
+            pass.maximum_detail =
+                dkr::runtime::online_presentation::maximum_racer_detail.load(std::memory_order_relaxed);
             pass.nested = true;
-            dkr::runtime::online_presentation::drawing_port.store(pass.port, std::memory_order_relaxed);
+            namespace op = dkr::runtime::online_presentation;
+            op::drawing_split_sky = pass.split;
+            op::drawing_port.store(pass.split ? op::kNoPass : pass.port, std::memory_order_relaxed);
+            TajCounter counter;
+            counter.place(rdram);
             render(rdram, local.get());
+            counter.restore(rdram);
+            op::drawing_split_sky = false;
             // The shared HUD (minimap and race-wide text) as a 1P race draws
             // it; the rest of the tick's multiplayer copy is left out of the
             // presented list (dkr_probe_local_pass_image).
-            {
+            if (!pass.split) {
                 dkr::runtime::GuestCallContext call(pass.entry->context);
                 call->r4 = static_cast<gpr>(static_cast<std::int32_t>(pass.holders[0]));
                 rdp_init(rdram, call.get());
@@ -923,9 +1192,10 @@ extern "C" void DKR_EIGHT_NAME(render_end)(uint8_t* rdram, recomp_context*, Gues
                 call->r7 = static_cast<gpr>(MEM_W(0x10, pass.entry->context.r29)); // render_scene's updateRate
                 hud_general(rdram, call.get());
             }
-            if (pass.port >= kRetailPlayers)
+            if (!pass.split && pass.port >= kRetailPlayers)
                 store_banked_hud(rdram);
-            else if (const auto hud = symbol_word(rdram, guest_symbols().player_hud); guest_pointer(hud, 59 * 0x20)) {
+            else if (const auto hud = symbol_word(rdram, guest_symbols().player_hud);
+                     !pass.split && guest_pointer(hud, 59 * 0x20)) {
                 const auto digit = static_cast<std::int8_t>(MEM_B(kTimerDigit, guest(hud)));
                 timer_digit = digit >= 0 && digit < 10 ? digit : std::int8_t(0);
             }
@@ -961,8 +1231,26 @@ extern "C" void DKR_EIGHT_NAME(render_end)(uint8_t* rdram, recomp_context*, Gues
         } else
             ++pass.skipped;
         lap(5); // image
-        restore_snapshot(rdram, pass.s1, pass.s1_stamp);
-        load_natives(pass.draw1, pass.sim1);
+        restore_snapshot(rdram, pass.s1, pass.s1_stamp, fits ? pass.image_stamp : dkr::online_stability::MirrorStamp{});
+        // The presented observations are the local pass's plus the rest of the
+        // tick's; the canonical render's own are dropped. When those ran past
+        // the observation budget (four viewports of eight racers in a busy hub),
+        // every later observation of the tick would be lost with them, the
+        // split-screen divider's among them, and the presented frame would keep
+        // the divider. Collect the rest of the tick from render entry instead.
+        if (pass.ready && pass.canonical_overflowed && pass.entry_draws) {
+            load_natives(pass.draw0, pass.sim1);
+            pass.canonical_draws = pass.entry_draws;
+            const auto level = symbol_word(rdram, guest_symbols().level_header);
+            if (pass.overflow_reported_level != level) {
+                pass.overflow_reported_level = level; // Diagnostics only.
+                std::fprintf(stderr,
+                             "[rollback][local-pass] canonical observations overflowed; the rest of the tick is "
+                             "collected from render entry (port=%u)\n",
+                             pass.port);
+            }
+        } else
+            load_natives(pass.draw1, pass.sim1);
         dkr_probe_audio_guards_restore(pass.guards1);
         lap(6); // restore S1
         if (pass.timing && (pass.passes + pass.skipped) % 300 == 0) {
@@ -978,6 +1266,8 @@ extern "C" void DKR_EIGHT_NAME(render_end)(uint8_t* rdram, recomp_context*, Gues
                          static_cast<unsigned long long>(pass.passes), static_cast<unsigned long long>(pass.skipped),
                          pass.local[0] - pass.begin[0], pass.canonical[0] - pass.begin[0]);
     }
+    // The canonical render is over: the objects it left out are drawn again.
+    dkr_probe_jv_canonical_show(rdram);
     if (!pass.timing)
         return;
     pass.timing = false;

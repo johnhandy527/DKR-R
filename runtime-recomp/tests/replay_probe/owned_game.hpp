@@ -1,5 +1,6 @@
 #pragma once
 #include "netplay/check_autopilot.hpp"
+#include "netplay/minigame_seats.hpp"
 #include "netplay/experimental_session.hpp"
 #include "netplay/experimental_presentation.hpp"
 #include "rom_revision.hpp"
@@ -57,6 +58,15 @@ struct OwnedSceneView {
     bool tt_camera = false;
     // Self-test autopilot input only (check_autopilot.hpp); one racer per port.
     AutopilotView autopilot;
+    // Ports that play the running minigame when racers are left over, 0 when
+    // everyone plays (netplay/minigame_seats.hpp, jointventure_policy.hpp).
+    std::uint8_t seats = 0;
+    // A JOINTVENTURE Adventure level runs (probe_jointventure.cpp).
+    bool jointventure = false;
+    minigames::CameraPorts ports = minigames::kDefaultPorts; // Settings slot -> controller, view only.
+    // Read-only presentation metadata. Never checkpointed or used for input.
+    std::uint8_t local_music = 0;
+    std::uint16_t music_channels = 0;
 };
 class OwnedGame : public SceneSimulation {
   public:
@@ -90,6 +100,10 @@ class OwnedGame : public SceneSimulation {
     virtual void set_confirmed_rumble_sink(ConfirmedRumbleSink sink) = 0;
     virtual std::span<const std::uint8_t> confirmed_records() const {
         return {};
+    }
+    // A pacing poll only needs the mode, not observations for eight racers.
+    virtual bool in_menu() const {
+        return scene_view().menu;
     }
 };
 // Production registry contains only linked, isolated full-scene engines.

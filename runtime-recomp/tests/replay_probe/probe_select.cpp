@@ -15,6 +15,8 @@
 #include "eight_humans_symbols.hpp"
 #include "guest_call_context.hpp"
 #include "netplay/eight_racer_block.h"
+#include "netplay/session_links/menu_control.hpp"
+#include "netplay/session_chat/race_faces.hpp"
 #include "recomp.h"
 #include <array>
 #include <cstdint>
@@ -185,9 +187,22 @@ extern "C" int DKR_SELECT_NAME(join)(uint8_t* rdram) {
 extern "C" int DKR_SELECT_NAME(input)(uint8_t* rdram, recomp_context* ctx, GuestFunction sound, GuestFunction stop,
                                       GuestFunction cheats) {
     const unsigned humans = choosing(rdram);
-    if (!humans)
-        return 0;
+    namespace menu = dkr::runtime::netplay::links::menu_control;
+    const auto vacancies = menu::vacant_seats;
     const auto& s = guest_symbols();
+    if (!humans) {
+        // Retail keeps distinct cursors. Let retail confirm the reserved
+        // character after all present players have made their selection.
+        if (vacancies && !MEM_W(0, guest(s.menu_ignore_input))) {
+            for (unsigned p = 0; p < kRetailPlayers; ++p)
+                if (!(vacancies & (1U << p)) && MEM_B(p, guest(s.select_active)) && !MEM_B(p, guest(s.select_status)))
+                    return 0;
+            for (unsigned p = 0; p < kRetailPlayers; ++p)
+                if ((vacancies & (1U << p)) && MEM_B(p, guest(s.select_active)) && !MEM_B(p, guest(s.select_status)))
+                    MEM_W(p * 4, guest(s.menu_buttons)) |= kA;
+        }
+        return 0;
+    }
     dkr::runtime::GuestCallContext codes(*ctx);
     cheats(rdram, codes.get());
     const bool shared = (static_cast<std::uint32_t>(codes->r2) & kSamePlayerCode) != 0;
@@ -231,6 +246,29 @@ extern "C" int DKR_SELECT_NAME(input)(uint8_t* rdram, recomp_context* ctx, Guest
         MEM_H(2, guest(s.menu_current_character)) = 0;
         play(rdram, *ctx, sound, kMoved, 0);
     }
+    if (vacancies && !MEM_W(0, guest(s.menu_ignore_input))) {
+        bool ready = true;
+        unsigned taken = 0;
+        for (unsigned p = 0; p < humans; ++p) {
+            if (!status(rdram, p)) {
+                if (!(vacancies & (1U << p)))
+                    ready = false;
+            } else if (identity(rdram, p) < 8) {
+                taken |= 1U << identity(rdram, p);
+            }
+        }
+        for (unsigned p = 0; ready && p < humans; ++p) {
+            if (!(vacancies & (1U << p)) || status(rdram, p))
+                continue;
+            const unsigned pick = menu::vacant_character(cursor(rdram, p), taken);
+            if (pick >= 8)
+                continue;
+            taken |= 1U << pick;
+            MEM_B(DKR_EIGHT_SELECT_CHARS + p, block(0)) = static_cast<std::int8_t>(pick);
+            MEM_H(DKR_EIGHT_SELECT_IDENTITY + p * 2, block(0)) = static_cast<std::int16_t>(pick);
+            MEM_B(DKR_EIGHT_SELECT_STATUS + p, block(0)) = 1;
+        }
+    }
     publish(rdram, humans);
     return 1;
 }
@@ -262,7 +300,15 @@ extern "C" int DKR_SELECT_NAME(pick)(uint8_t* rdram, recomp_context* ctx, GuestF
 // charselect_free entry. Leaving forwards: hand players 5 to 8 their characters
 // (the retail loop writes the first four right after) and give the following
 // menus the four players they have room for.
+// JOINTVENTURE with three or more players then pretends two for Game Select,
+// whose Adventure retail offers to one or two players only
+// (probe_jointventure.cpp).
+static void leave_eight(uint8_t* rdram);
 extern "C" void DKR_SELECT_NAME(leave)(uint8_t* rdram) {
+    leave_eight(rdram);
+    dkr_probe_jv_select_leave(rdram);
+}
+static void leave_eight(uint8_t* rdram) {
     const unsigned humans = choosing(rdram);
     if (!humans)
         return;
@@ -489,6 +535,23 @@ extern "C" void DKR_SELECT_NAME(setup_input)(uint8_t* rdram, recomp_context* ctx
     }
     if (back || confirmed || moved)
         play(rdram, *ctx, sound, back ? kBack : confirmed ? kConfirmed : kPicked, 0);
+    // Keep B available when nobody is ready. Once someone confirms, an
+    // absent driver must not block the transition after the track handoff.
+    const auto vacancies = dkr::runtime::netplay::links::menu_control::vacant_seats;
+    if (humans == 8 && vacancies) {
+        bool any_ready = false;
+        for (unsigned p = 0; p < humans; ++p)
+            if (!(vacancies & (1U << p)) && setup_confirmed(rdram, p))
+                any_ready = true;
+        for (unsigned p = 0; p < humans; ++p) {
+            if (!(vacancies & (1U << p)))
+                continue;
+            if (p < kRetailPlayers)
+                MEM_B(p, guest(s.vehicle_confirm)) = any_ready;
+            else
+                MEM_B(DKR_EIGHT_SETUP_CONFIRM + p - kRetailPlayers, block(0)) = any_ready;
+        }
+    }
     const unsigned ready = setup_count(rdram, humans), retail = setup_count(rdram, kRetailPlayers);
     const bool waiting = ready - retail < humans - kRetailPlayers;
     if (waiting && stage > 0) // Player 5 to 8 took the confirmation back.
@@ -550,6 +613,9 @@ extern "C" void DKR_SELECT_NAME(setup_draw)(uint8_t* rdram, recomp_context* ctx,
     set_font(0); // ASSET_FONTS_FUNFONT
     for (unsigned p = 0; p < humans; ++p) {
         const int x = p < 4 ? 90 : 230, y = 112 + static_cast<int>(p % 4) * 14;
+        if (humans == 8 && dkr::runtime::netplay::links::menu_control::confirmed_picker &&
+            !dkr_eight_word(rdram, DKR_EIGHT_PICKER))
+            dkr::faces::vehicle_badges[p] = {float(x - 69 - 160), float(y - 120), true};
         const bool confirmed = setup_confirmed(rdram, p);
         const int vehicle = setup_vehicle(rdram, p);
         if (confirmed)

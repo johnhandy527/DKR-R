@@ -1,4 +1,5 @@
 #include "hud_layout_policy.hpp"
+#include "hud_reference_layout.hpp"
 #include "runtime_hud_layout.hpp"
 #include "virtual_pak_policy.hpp"
 
@@ -10,6 +11,16 @@
 using namespace dkr::runtime;
 
 int main() {
+    for (float aspect : {4.F / 3.F, 16.F / 10.F, 16.F / 9.F}) {
+        for (auto element : {26U, 34U, 59U}) {
+            const auto shared =
+                hud::reference::anchor(element, hud::Widget::Stopwatch, hud::groups::Scenario::Adventure, false, true);
+            assert(hud::reference::transform(hud::LayoutMode::FitToViewport, aspect, shared, 0, false).x == 0.F);
+            const auto solo =
+                hud::reference::anchor(element, hud::Widget::Stopwatch, hud::groups::Scenario::TimeTrial, false, false);
+            assert(solo == -1);
+        }
+    }
     for (int layout : {0, 1, 2, 3}) {
         for (int owner = -1; owner <= 4; ++owner) {
             for (std::size_t element = 0; element < 59; ++element) {
@@ -33,6 +44,13 @@ int main() {
     static_assert(hud::anchor_gutter_delta(hud::Anchor::BottomRight, 16.0F / 9.0F) > 0.0F);
     assert(std::fabs(hud::split_gutter_authored(16.0F / 9.0F) - (80.0F / 3.0F)) < 0.0001F);
     assert(std::fabs(hud::fullscreen_gutter_authored(16.0F / 9.0F) - (160.0F / 3.0F)) < 0.0001F);
+    for (const auto aspect : {4.0F / 3.0F, 16.0F / 9.0F, 21.0F / 9.0F}) {
+        for (const auto mode : {hud::LayoutMode::Original, hud::LayoutMode::FitToViewport}) {
+            assert(hud::widget_layout_mode(mode, aspect, false) == mode);
+            const auto movie = aspect > hud::kOriginalHudAspect ? hud::LayoutMode::FitToViewport : mode;
+            assert(hud::widget_layout_mode(mode, aspect, true) == movie);
+        }
+    }
     assert(std::fabs(hud::hud_viewport_horizontal_cover(16.0F / 9.0F) - (4.0F / 3.0F)) < 0.0001F);
     static_assert(hud::hud_viewport_horizontal_cover(4.0F / 3.0F) == 1.0F);
     constexpr auto encoded_cover = hud::encode_hud_viewport_cover(16.0F / 9.0F);

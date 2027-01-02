@@ -1,5 +1,6 @@
 #pragma once
 #include "cloud_saves/sync.hpp"
+#include "track_lab/library.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -43,6 +44,8 @@ struct SyncedFriend {
     bool operator==(const SyncedFriend&) const = default;
 };
 struct Snapshot {
+    laboratory::State lab;
+    bool lab_checking = false;
     std::string friends_owner;
     bool friends_current = false;
     std::vector<SyncedFriend> synced_friends;
@@ -63,6 +66,9 @@ struct Snapshot {
     bool cancelling_sign_in = false;
     int layout = 0;
 };
+inline bool track_lab_access(const Snapshot& snapshot) {
+    return !snapshot.signing_in && snapshot.lab.allowed(snapshot.user);
+}
 // No network/disk/decoder activity in view(). All mutations are background
 // jobs, with immutable UI snapshots and account-generation fencing.
 class Service {
@@ -77,6 +83,9 @@ class Service {
     std::vector<std::uint8_t> sync_release(std::string id, std::string digest, std::uint64_t size, std::stop_token stop,
                                            const std::function<void(std::size_t)>& received);
     void refresh();
+    void refresh_track_lab_access(bool force = false);
+    void track_lab_action(std::string action, Json input = Json::object(), std::filesystem::path zip = {});
+    void pause_track_lab();
     void load_leaderboards(std::string cursor = {}, std::optional<LeaderboardTrackQuery> track = {});
     Json overall_rankings(const std::string& player = {}, unsigned offset = 0);
     Json overall_player_summary(const std::string& player);
@@ -88,6 +97,7 @@ class Service {
     void review_ranked_run(const std::string& id, bool publish, std::string reason);
     void save_ranked_replay(const std::string& id, const std::filesystem::path& destination, bool own_run);
     Json web_room(Json event, unsigned& epoch, std::stop_token stop);
+    Json community(Json event, std::stop_token stop);
     void gameplay(bool active);
     void set_cloud_saves(const std::string& account, bool enabled);
     void sync_cloud_saves(const std::string& account, cloud_saves::SyncScope scope = cloud_saves::SyncScope::All);
@@ -103,6 +113,7 @@ class Service {
     void verify_release(const Json& item, const Json& release, bool download_after = false);
     void pause_download(std::string key);
     void resume_download(std::string key);
+    bool dismiss_failed_download(const Download& shown);
     void clear_completed_history();
     void clear_messages();
     bool begin_install(std::string key);
@@ -120,6 +131,7 @@ class Service {
                           const cloud_saves::ProgressBatch* progress, std::stop_token stop);
     void publish_progress(std::stop_token stop);
 
+    friend struct ManualLogs;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

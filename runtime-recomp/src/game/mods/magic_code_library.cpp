@@ -3,6 +3,7 @@
 #include "online_mod_bundle.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <functional>
 #include <random>
 #include <tuple>
@@ -448,11 +449,29 @@ FrozenSet Library::freeze(std::string_view revision, bool online, const std::map
             auto p = inspect(*bytes, version_);
             if (p->id != id)
                 bad("package ID differs from its offline profile");
+            // The original Library releases are now built in. Leave player
+            // profiles intact but never execute a second copy of these hooks.
+            if ((id == "road_shadows" &&
+                 p->digest == "78896587f58e61b8f017c8c965cc4cc91c155c527ddbb199bb550ceb78ff748d") ||
+                (id == "side_b_speedway" &&
+                 p->digest == "be80a63bc837716598a63218c9a27b14927435f71279f78557165c330c7c1c4d"))
+                continue;
             // Derive the domain from authenticated package metadata, never the
             // mutable catalogue hint. Local cameras cannot enter race/save hashes.
-            if (p->modules.contains("presentation") != presentation ||
+            if ((online && p->modules.contains("visual-assets")) ||
+                p->modules.contains("presentation") != presentation ||
                 (online && p->id == "dkr_custom_soundtracks" && p->modules.contains("soundtrack")))
                 continue;
+            // Online JOINTVENTURE already lets every racer drive the hubs and
+            // race the bosses (netplay/jointventure_policy.hpp); the community
+            // "Joint Venture Splitscreen" code (JointAdventure++) would apply
+            // its two-player version on top. Leave it out of online sessions;
+            // offline play still loads it.
+            if (online && p->id == "dkr_jointventure_splitscreen") {
+                std::fprintf(stderr, "[mods][code] %s is built into online JOINTVENTURE; left out of this session\n",
+                             p->id.c_str());
+                continue;
+            }
             std::size_t resource_bytes = bytes->size() + p->binary.size() * 2;
             for (const auto& [name, r] : p->resources)
                 resource_bytes += r.size();

@@ -40,7 +40,7 @@ void DrawOlActiveHostSettings(float width, const dkr::online_stability::HostSett
         if (OlSelect("menu-ownership", "Who controls the menus?", &menu, ownership, inner))
             draft.menu_control = unsigned(menu);
         PaddockGap(16.F);
-        if (OlSelect("maximum-racers", "Maximum players", &maximum, racers, inner))
+        if (OlSelect("maximum-racers", "Maximum racers", &maximum, racers, inner))
             draft.maximum_players = unsigned(maximum + 2);
         PaddockGap(16.F);
         OlParagraph("Online mode: Rollback", 15.F, kOlCream, inner);
@@ -73,6 +73,10 @@ void DrawOlActiveHostSettings(float width, const dkr::online_stability::HostSett
         bool full_detail = draft.full_detail;
         OlSwitchRow("##full-detail-lobby", "Full detail", "Create a new lobby to change Full detail.", &full_detail,
                     inner, true);
+        PaddockGap(16.F);
+        bool adventure = draft.adventure;
+        OlSwitchRow("##adventure-lobby", "Adventure", "Create a new lobby to change Adventure.", &adventure, inner,
+                    true);
         PaddockGap(16.F);
         const auto plan = stability::plan_host_settings(view.current, draft, view.context);
         if (!plan) {

@@ -70,6 +70,51 @@ bool OlPartySwap(unsigned port, lobby_party::MemberId outgoing, lobby_party::Mem
                    : "The racing place changed. Choose it again.");
     return valid;
 }
+void DrawOlSpectatorChoices(float width) {
+    const auto& link = g_ol_party.link;
+    const auto& offer = link.recovery;
+    if (OlPartyWatching() && link.running && !link.stopping && !link.host && offer.current(link.party)) {
+        if (offer.choice) {
+            OlParagraph(offer.choice == 2 ? "The CPU will finish this race for you."
+                                          : "Syncing your place. Keep watching until control returns.",
+                        14.F, kOlCream, width);
+        } else {
+            OlParagraph("The CPU keeps driving until your game catches up.", 14.F, kOlCream, width);
+            const bool now = OlButton("Rejoin now");
+            const bool later = offer.race && OlButton("Return after this race");
+            if (now || later) {
+                const bool sent = lobby_party::party_choose_return(&dkr::runtime::netplay::session(), offer, later);
+                OlNotify(sent ? "Waiting for the host to confirm your return." : "The return offer changed.");
+            }
+        }
+        PaddockGap(8.F);
+    }
+    static const std::vector<std::string> modes{"All splits", "Follow player", "T.T.-style director"};
+    int camera = int(g_ol_party.link.camera);
+    if (OlSelect("spectator-camera", "Watch camera", &camera, modes, width))
+        lobby_party::party_camera(&dkr::runtime::netplay::session(), lobby_party::WatchCamera(camera),
+                                  g_ol_party.link.target);
+    if (camera == int(lobby_party::WatchCamera::Follow)) {
+        std::vector<std::string> names;
+        std::vector<unsigned> ports;
+        int selected = 0;
+        for (unsigned p = 0; p < lobby_party::RacingPorts; ++p)
+            if (const auto* m = OlPartyMember(g_ol_party.link.party.controls[p].member)) {
+                if (p == g_ol_party.link.target)
+                    selected = int(ports.size());
+                ports.push_back(p);
+                names.push_back("P" + std::to_string(p + 1) + " - " + m->name);
+            }
+        PaddockGap(10.F);
+        if (!ports.empty() && OlSelect("spectator-target", "Follow racer", &selected, names, width))
+            lobby_party::party_camera(&dkr::runtime::netplay::session(), lobby_party::WatchCamera::Follow,
+                                      ports[std::size_t(selected)]);
+    }
+    PaddockGap(8.F);
+    OlParagraph("D-pad left/right: racer. C-up: camera. No controller port is assigned to a spectator.", 14.F, kOlSoft,
+                width);
+}
+
 void DrawOlPartySpectators(float width, const OnlineFrame& frame) {
     if (!OlPartyActive())
         return;
@@ -81,7 +126,7 @@ void DrawOlPartySpectators(float width, const OnlineFrame& frame) {
     const char* action = OlPartyWatching() ? (OlPartyLive() ? "Request a place" : "View players") : "Manage players";
     const float button = OlButtonWidth(action);
     const bool pair = width - button - 12.F >= 230.F;
-    OlParagraph("SPECTATORS " + std::to_string(OlPartySpectators()) + " / 8", 17.F, kOlCream,
+    OlParagraph("SPECTATORS " + std::to_string(OlWatchingCount()) + " / 8", 17.F, kOlCream,
                 pair ? width - button - 12.F : width, true);
     const float label_height = ImGui::GetItemRectSize().y;
     ImGui::SetCursorScreenPos(pair ? ImVec2{at.x + width - button, at.y} : ImVec2{at.x, at.y + label_height + 8.F});
@@ -97,8 +142,9 @@ void DrawOlPartySpectators(float width, const OnlineFrame& frame) {
     float x = 0, y = 0;
     unsigned count = 0;
     const auto routes = dkr::relay::view(&dkr::runtime::netplay::session());
+    const bool managed = OlManagedRoom();
     for (const auto& m : g_ol_party.link.party.members)
-        if (m.role == lobby_party::Role::Spectator) {
+        if (OlVisibleObserver(m, managed)) {
             ++count;
             ImGui::PushID(std::to_string(m.id).c_str());
             const std::string name =
@@ -106,17 +152,25 @@ void DrawOlPartySpectators(float width, const OnlineFrame& frame) {
             const auto ping =
                 dkr::relay::lobby_card_ping(routes, std::to_string(m.id), m.host, m.id == g_ol_party.link.local, 255,
                                             g_ol_party.link.party.generation);
+            const auto badge = dkr::platform_badge::room.get(m.id);
             const std::string suffix = " - " + ping.text;
             const auto type = OlRead(15.F, true);
-            const std::string shown =
-                PaddockEllipsize(type, name,
-                                 std::max(20.F, std::min(width, 360.F) - 32.F - PaddockMeasure(type, suffix))) +
-                suffix;
-            const float w = std::min(width, OlButtonWidth(shown.c_str()));
-            if (x > 0 && x + w > width) {
+            const float badge_width = OlPlatformWidth(badge);
+            const float min_button = std::max(112.F, 52.F + PaddockMeasure(type, suffix));
+            const float room = width - min_button;
+            const float icon_width = room >= badge_width ? badge_width : room >= 86.F ? room : 0.F;
+            const std::string shown = PaddockEllipsize(type, name,
+                                                       std::max(20.F, std::min(width - icon_width, 360.F) - 32.F -
+                                                                          PaddockMeasure(type, suffix))) +
+                                      suffix;
+            const float w = std::min(width - icon_width, OlButtonWidth(shown.c_str()));
+            if (x > 0 && x + w + icon_width > width) {
                 x = 0;
                 y += 48.F;
             }
+            if (icon_width)
+                x += DrawOlPlatforms(ImGui::GetWindowDrawList(), {chips.x + x, chips.y + y + 11.F}, badge,
+                                     icon_width - 6.F);
             ImGui::SetCursorScreenPos({chips.x + x, chips.y + y});
             const auto tooltip = name + "\n" + ping.detail;
             if (OlButton(shown.c_str(), OlTone::Plain, w, tooltip.c_str()))
@@ -131,30 +185,39 @@ void DrawOlPartySpectators(float width, const OnlineFrame& frame) {
         OlParagraph("No spectators yet. Friends can join with Watch Race.", 14.F, kOlSoft, width);
     if (OlPartyWatching()) {
         PaddockGap(14.F);
-        static const std::vector<std::string> modes{"All splits", "Follow player", "T.T.-style director"};
-        int camera = int(g_ol_party.link.camera);
-        if (OlSelect("spectator-camera", "Watch camera", &camera, modes, width))
-            lobby_party::party_camera(&dkr::runtime::netplay::session(), lobby_party::WatchCamera(camera),
-                                      g_ol_party.link.target);
-        if (camera == int(lobby_party::WatchCamera::Follow)) {
-            std::vector<std::string> names;
-            std::vector<unsigned> ports;
-            int selected = 0;
-            for (unsigned p = 0; p < lobby_party::RacingPorts; ++p)
-                if (const auto* m = OlPartyMember(g_ol_party.link.party.controls[p].member)) {
-                    if (p == g_ol_party.link.target)
-                        selected = int(ports.size());
-                    ports.push_back(p);
-                    names.push_back("P" + std::to_string(p + 1) + " - " + m->name);
-                }
-            PaddockGap(10.F);
-            if (!ports.empty() && OlSelect("spectator-target", "Follow racer", &selected, names, width))
-                lobby_party::party_camera(&dkr::runtime::netplay::session(), lobby_party::WatchCamera::Follow,
-                                          ports[std::size_t(selected)]);
+        constexpr const char* popup = "Watch race###spectator-choices";
+        if (OlButton("Watch camera"))
+            ImGui::OpenPopup(popup);
+        if (ImGui::IsPopupOpen(popup)) {
+            const auto* vp = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, {.5F, .5F});
+            ImGui::SetNextWindowSize({std::min(610.F, vp->WorkSize.x - 32.F), 0.F});
         }
-        PaddockGap(8.F);
-        OlParagraph("D-pad left/right: racer. C-up: camera. No controller port is assigned to a spectator.", 14.F,
-                    kOlSoft, width);
+        if (BeginPaddockModalWindow(popup, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+            DrawOlSpectatorChoices(ImGui::GetContentRegionAvail().x);
+            PaddockGap(12.F);
+            if (OlPartyLive()) {
+                const OlDisabled disabled(OlPartyChanging(frame));
+                if (OlButton("Request a place", OlTone::Go)) {
+                    g_ol_manage_open = true;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+            }
+            if (frame.in_lobby) {
+                if (OlButton("Overlays")) {
+                    g_online_page.section = OlSection::Overlays;
+                    ImGui::CloseCurrentPopup();
+                }
+                if (ImGui::GetContentRegionAvail().x > 200.F)
+                    ImGui::SameLine();
+            }
+            if (OlButton("Back to watching") ||
+                (ImGui::IsWindowFocused() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                                              ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))))
+                ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
     }
     if (g_ol_party.link.party.handover) {
         PaddockGap(12.F);
@@ -335,7 +398,10 @@ void DrawOlPartyDialogs(const OnlineFrame& frame) {
         const float height = std::min(62.F * g_ol_party.link.party.members.size(),
                                       std::max(100.F, ImGui::GetIO().DisplaySize.y * .6F - 140.F));
         ImGui::BeginChild("##restored-party-members", {width, height}, false);
+        const bool managed = OlManagedRoom();
         for (const auto& m : g_ol_party.link.party.members) {
+            if (m.role == lobby_party::Role::Spectator && !OlVisibleObserver(m, managed))
+                continue;
             ImGui::PushID(std::to_string(m.id).c_str());
             const float inner = std::max(1.F, ImGui::GetContentRegionAvail().x);
             const std::string label = m.name + (m.role == lobby_party::Role::Spectator

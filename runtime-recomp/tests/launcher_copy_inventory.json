@@ -123,8 +123,8 @@
     {
       "id": "COPY-018",
       "file": "runtime_graphics_ui.inl",
-      "previous": "Adjust the game display and visual detail.",
-      "approved": "Display, effects and scenery.",
+      "previous": "Display, effects and scenery.",
+      "approved": "Display",
       "verification": "literal"
     },
     {
@@ -256,8 +256,8 @@
     {
       "id": "COPY-037",
       "file": "runtime_graphics_ui.inl",
-      "previous": "Renderer & performance",
-      "approved": "Advanced graphics",
+      "previous": "Advanced graphics",
+      "approved": "Advanced",
       "verification": "literal"
     },
     {
@@ -355,7 +355,7 @@
       "id": "COPY-051",
       "file": "runtime_graphics_ui.inl",
       "previous": "For one and two players. HUD size stays at 100%; three and four-player HUDs are unchanged.",
-      "approved": "Choose the HUD area for 1-2 players.",
+      "approved": "Choose the HUD area for one or two players and personal online views.",
       "verification": "literal"
     },
     {
@@ -767,15 +767,15 @@
     {
       "id": "COPY-110",
       "file": "runtime_graphics_ui.inl",
-      "previous": "Restore graphics defaults",
-      "approved": "Restore original graphics",
+      "previous": "Restore original graphics",
+      "approved": "Presets##graphics",
       "verification": "literal"
     },
     {
       "id": "COPY-111",
       "file": "runtime_graphics_ui.inl",
-      "previous": "RESTORE GRAPHICS DEFAULTS",
-      "approved": "RESTORE ORIGINAL GRAPHICS",
+      "previous": "RESTORE ORIGINAL GRAPHICS",
+      "approved": "Restore original##graphics",
       "verification": "literal"
     },
     {
@@ -1494,14 +1494,14 @@
     },
     {
       "id": "COPY-214",
-      "file": "runtime_online_ui.inl",
+      "file": "directory_ui.inl",
       "previous": "Your controls stay yours, whatever player number you get.",
-      "approved": "Choose your local control profile.",
+      "approved": "Your controls · Player ",
       "verification": "literal"
     },
     {
       "id": "COPY-215",
-      "file": "runtime_online_ui.inl",
+      "file": "lobby_sidebar.inl",
       "previous": "You race with",
       "approved": "Your controls",
       "verification": "literal"
@@ -1515,21 +1515,21 @@
     },
     {
       "id": "COPY-217",
-      "file": "runtime_online_ui.inl",
+      "file": "lobby_sidebar.inl",
       "previous": "The host supplies a separate online save. Your single-player progress is kept.",
       "approved": "Uses the host's online save. Offline progress stays separate.",
       "verification": "literal"
     },
     {
       "id": "COPY-218",
-      "file": "runtime_online_ui.inl",
+      "file": "lobby_sidebar.inl",
       "previous": "None on. Friends need none on too.",
       "approved": "None enabled.",
       "verification": "literal"
     },
     {
       "id": "COPY-219",
-      "file": "runtime_online_ui.inl",
+      "file": "lobby_sidebar.inl",
       "previous": " on. Friends need the same ones.",
       "approved": " enabled.",
       "verification": "literal"
@@ -1783,7 +1783,7 @@
       "id": "COPY-255",
       "file": "runtime_online_ui.inl",
       "previous": "Races and minigames support 2â4 racers. Adventure supports 2.",
-      "approved": "Adventure supports 2 players, boss races included. Races support up to 8. Minigames have 4 players: racers 5 to 8 watch them. With 5 or more racers everyone sees their own racer full screen.",
+      "approved": "Races support up to 8 players. Minigames have 4 seats. Other racers watch until the next event. With 5 or more racers everyone sees their own racer full screen.",
       "verification": "literal"
     },
     {

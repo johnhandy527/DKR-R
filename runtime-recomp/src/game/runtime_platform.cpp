@@ -1,4 +1,5 @@
 #include "time_trial/session.hpp"
+#include "controller_feedback/poll_timing.hpp"
 #include "runtime_hud_layout.hpp"
 #if defined(__APPLE__) && !defined(DKR_IOS)
 #include <atomic>
@@ -13,8 +14,12 @@ static std::atomic<bool> mac_app_active{false};
 #include "netplay/session_chat/input_policy.hpp"
 #include "invite_handoff.hpp"
 #include "runtime_platform.hpp"
+#include "display_delivery.hpp"
 #include "application_layout.hpp"
 #include "audio_equalizer.hpp"
+#include "voice_ducking.hpp"
+#include "audio_mix_policy.hpp"
+#include "online_audio_clock.hpp"
 #include "controller_snapshot.hpp"
 #include "controller_mapping_policy.hpp"
 #include "custom_music.hpp"
@@ -34,6 +39,7 @@ static std::atomic<bool> mac_app_active{false};
 #include "virtual_pak_policy.hpp"
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
 #include "netplay/experimental_runtime.hpp"
+#include "replay_probe_capture.hpp"
 #endif
 
 #if DKR_RUNTIME_HAS_RT64
@@ -183,6 +189,9 @@ std::vector<std::int16_t> g_audio_swap_buffer;
 // A custom track's music file, rendered per output block (custom_music).
 std::vector<float> g_custom_music_buffer;
 dkr::runtime::audio::StereoEqualizer g_audio_equalizer;
+dkr::runtime::audio::DuckRamp g_voice_duck_ramp;
+dkr::runtime::audio::AudioRestart g_audio_restart;
+dkr::runtime::audio::OnlineAudioClock g_online_audio_clock;
 std::uint32_t g_audio_callback_frames = 0;
 bool g_audio_playback_started = false;
 std::size_t g_audio_nominal_block_frames = 0;
@@ -584,7 +593,8 @@ void RefreshControllers(bool force = true) {
             ++iterator;
         }
     }
-    for (int index = 0; index < SDL_NumJoysticks(); ++index) {
+    const int device_count = SDL_NumJoysticks();
+    for (int index = 0; index < device_count; ++index) {
         const SDL_JoystickID instance = SDL_JoystickGetDeviceInstanceID(index);
         const bool already_open =
             std::any_of(g_controller_devices.begin(), g_controller_devices.end(),
@@ -1395,9 +1405,9 @@ ultramodern::renderer::WindowHandle dkr::runtime::platform::create_window() {
         Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
 #if !defined(__ANDROID__) && !defined(DKR_IOS)
         // ui::configure restores the saved graphics config before this call.
-        // Use borderless desktop fullscreen, matching RT64's normal window
-        // mode, without changing the user's display mode or resolution.
-        if (ultramodern::renderer::get_graphics_config().wm_option == ultramodern::renderer::WindowMode::Fullscreen) {
+        // Exclusive mode needs the selected monitor, available after creation.
+        if (ultramodern::renderer::get_graphics_config().wm_option == ultramodern::renderer::WindowMode::Fullscreen &&
+            !dkr::delivery::exclusive.load()) {
             flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
         }
 #endif
@@ -1407,14 +1417,24 @@ ultramodern::renderer::WindowHandle dkr::runtime::platform::create_window() {
         flags |= SDL_WINDOW_METAL;
 #endif
 #endif
+        int initial_width = 1440, initial_height = 900;
+#if !defined(__ANDROID__) && !defined(DKR_IOS) && !defined(__EMSCRIPTEN__)
+        SDL_Rect usable{};
+        if (!(flags & SDL_WINDOW_FULLSCREEN) && SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w >= 800 &&
+            usable.h >= 600) {
+            initial_width = std::min(initial_width, usable.w);
+            initial_height = std::min(initial_height, usable.h);
+        }
+#endif
         g_window = SDL_CreateWindow("DKR-R - Diddy Kong Racing Recompiled", SDL_WINDOWPOS_CENTERED,
-                                    SDL_WINDOWPOS_CENTERED, 1440, 900, flags);
+                                    SDL_WINDOWPOS_CENTERED, initial_width, initial_height, flags);
 #if defined(__linux__) && !defined(__ANDROID__)
         if (!g_window && (flags & SDL_WINDOW_VULKAN)) {
             std::fprintf(stderr, "[boot][window] Vulkan window unavailable; opening the launcher: %s\n",
                          SDL_GetError());
-            g_window = SDL_CreateWindow("DKR-R - Diddy Kong Racing Recompiled", SDL_WINDOWPOS_CENTERED,
-                                        SDL_WINDOWPOS_CENTERED, 1440, 900, flags & ~SDL_WINDOW_VULKAN);
+            g_window =
+                SDL_CreateWindow("DKR-R - Diddy Kong Racing Recompiled", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                 initial_width, initial_height, flags & ~SDL_WINDOW_VULKAN);
         }
 #endif
         if (g_window == nullptr) {
@@ -1425,6 +1445,15 @@ ultramodern::renderer::WindowHandle dkr::runtime::platform::create_window() {
             // responsive down to this size. Prevent a window-manager resize
             // from making controller targets or binding cards unusably small.
             SDL_SetWindowMinimumSize(g_window, 800, 600);
+            if (dkr::delivery::exclusive.load() &&
+                ultramodern::renderer::get_graphics_config().wm_option ==
+                    ultramodern::renderer::WindowMode::Fullscreen &&
+                !dkr::runtime::launcher::apply_window_mode(g_window, true, true)) {
+                auto config = ultramodern::renderer::get_graphics_config();
+                config.wm_option = ultramodern::renderer::WindowMode::Windowed;
+                dkr::delivery::borderless.store(false);
+                ultramodern::renderer::set_graphics_config(config);
+            }
 #endif
         }
     }
@@ -1552,7 +1581,7 @@ ultramodern::renderer::WindowHandle dkr::runtime::platform::prepare_window_for_g
         if (flags & SDL_WINDOW_MAXIMIZED)
             SDL_MaximizeWindow(g_window);
         const auto fullscreen = flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP);
-        if (fullscreen && SDL_SetWindowFullscreen(g_window, fullscreen) != 0)
+        if (fullscreen && !launcher::apply_window_mode(g_window, true, fullscreen == SDL_WINDOW_FULLSCREEN))
             std::fprintf(stderr, "[boot][window] game fullscreen restore failed: %s\n", SDL_GetError());
         if (!(flags & SDL_WINDOW_HIDDEN))
             SDL_ShowWindow(g_window);
@@ -1607,7 +1636,7 @@ void* dkr::runtime::platform::prepare_window_for_launcher(bool retire_game_surfa
         if (flags & SDL_WINDOW_MAXIMIZED)
             SDL_MaximizeWindow(g_window);
         const auto fullscreen = flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP);
-        if (fullscreen && SDL_SetWindowFullscreen(g_window, fullscreen) != 0)
+        if (fullscreen && !launcher::apply_window_mode(g_window, true, fullscreen == SDL_WINDOW_FULLSCREEN))
             std::fprintf(stderr, "[rollback][window-return] fullscreen restore failed: %s\n", SDL_GetError());
         if (!(flags & SDL_WINDOW_HIDDEN))
             SDL_ShowWindow(g_window);
@@ -1782,20 +1811,24 @@ bool dkr::runtime::platform::handle_window_shortcut(const void* raw_event, bool 
 void dkr::runtime::platform::toggle_fullscreen(bool renderer_active) {
     auto config = ultramodern::renderer::get_graphics_config();
     const bool fullscreen = config.wm_option == ultramodern::renderer::WindowMode::Fullscreen;
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__))
+    (void)renderer_active;
+    if (!launcher::apply_window_mode(g_window, !fullscreen, dkr::delivery::exclusive.load()))
+        return;
+#endif
     config.wm_option =
         fullscreen ? ultramodern::renderer::WindowMode::Windowed : ultramodern::renderer::WindowMode::Fullscreen;
     ultramodern::renderer::set_graphics_config(config);
     dkr::runtime::ui::persist_settings();
 
-    // The launcher has no RT64 swap chain yet, so SDL owns this transition.
-    // In game, publishing GraphicsConfig lets RT64 switch at its safe update
-    // boundary instead of changing the native window underneath a present.
+#if !defined(_WIN32) && (!defined(__linux__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__))
     if (!renderer_active && g_window != nullptr) {
         const Uint32 mode = fullscreen ? 0U : SDL_WINDOW_FULLSCREEN_DESKTOP;
         if (SDL_SetWindowFullscreen(g_window, mode) != 0) {
             std::fprintf(stderr, "[window] fullscreen toggle failed: %s\n", SDL_GetError());
         }
     }
+#endif
 
     g_cursor_last_activity_ms = SDL_GetTicks64();
     if (g_cursor_hidden) {
@@ -1803,6 +1836,73 @@ void dkr::runtime::platform::toggle_fullscreen(bool renderer_active) {
         g_cursor_hidden = false;
     }
 }
+
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__))
+namespace {
+SDL_HitTestResult SDLCALL WindowGripHit(SDL_Window* win, const SDL_Point* p, void*) {
+    int w = 0, h = 0;
+    SDL_GetWindowSize(win, &w, &h);
+    using dkr::delivery::Hit;
+    switch (dkr::delivery::hit(p->x, p->y, w, h)) {
+    case Hit::Move:
+        return SDL_HITTEST_DRAGGABLE;
+    case Hit::N:
+        return SDL_HITTEST_RESIZE_TOP;
+    case Hit::S:
+        return SDL_HITTEST_RESIZE_BOTTOM;
+    case Hit::E:
+        return SDL_HITTEST_RESIZE_RIGHT;
+    case Hit::W:
+        return SDL_HITTEST_RESIZE_LEFT;
+    case Hit::NW:
+        return SDL_HITTEST_RESIZE_TOPLEFT;
+    case Hit::NE:
+        return SDL_HITTEST_RESIZE_TOPRIGHT;
+    case Hit::SE:
+        return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+    case Hit::SW:
+        return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+    default:
+        return SDL_HITTEST_NORMAL;
+    }
+}
+void RefreshWindowGrip(SDL_Window* win, bool full, bool focused, std::uint64_t now, std::uint64_t activity) {
+    static Uint32 id = 0;
+    static bool installed = false, attempted = false;
+    const auto current = win ? SDL_GetWindowID(win) : 0U;
+    if (id != current) {
+        id = current;
+        installed = attempted = false;
+        dkr::delivery::unsupported.store(false);
+    }
+    const bool wanted = win && !full && dkr::delivery::borderless.load();
+    if (wanted != attempted) {
+        attempted = wanted;
+        if (wanted) {
+            installed = SDL_SetWindowHitTest(win, WindowGripHit, nullptr) == 0;
+            dkr::delivery::unsupported.store(!installed);
+        } else {
+            if (installed)
+                SDL_SetWindowHitTest(win, nullptr, nullptr);
+            installed = false;
+            dkr::delivery::unsupported.store(false);
+        }
+    }
+    // Fullscreen can outlive the grip callback. Reconcile the actual frame
+    // independently, including a fresh surface or a cancelled preview.
+    if (win && !full && ((SDL_GetWindowFlags(win) & SDL_WINDOW_BORDERLESS) != 0) != installed)
+        SDL_SetWindowBordered(win, installed ? SDL_FALSE : SDL_TRUE);
+    bool reveal = false;
+    if (installed && focused && now - activity < 1300) {
+        int x, y, w, h;
+        SDL_GetMouseState(&x, &y);
+        SDL_GetWindowSize(win, &w, &h);
+        reveal = (y < 48 && x >= w / 2 - 80 && x <= w / 2 + 80) || (x > w - 48 && y > h - 48);
+    }
+    dkr::delivery::grip.store(reveal, std::memory_order_relaxed);
+}
+} // namespace
+#endif
 
 void dkr::runtime::platform::update_fullscreen_cursor(const void* raw_event) {
     const auto* event = static_cast<const SDL_Event*>(raw_event);
@@ -1821,7 +1921,19 @@ void dkr::runtime::platform::update_fullscreen_cursor(const void* raw_event) {
         }
     }
 
-    const auto& config = ultramodern::renderer::get_graphics_config();
+    auto config = ultramodern::renderer::get_graphics_config();
+    // The in-game overlay can run on the render thread. Apply its selection
+    // once here on the window owner thread, including changes between full modes.
+    if (!event && g_window && dkr::delivery::window_change_pending.exchange(false) &&
+        !launcher::apply_window_mode(g_window, config.wm_option == ultramodern::renderer::WindowMode::Fullscreen,
+                                     dkr::delivery::exclusive.load())) {
+        const Uint32 actual = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
+        config.wm_option =
+            actual ? ultramodern::renderer::WindowMode::Fullscreen : ultramodern::renderer::WindowMode::Windowed;
+        dkr::delivery::exclusive.store(actual == SDL_WINDOW_FULLSCREEN);
+        ultramodern::renderer::set_graphics_config(config);
+        ui::persist_settings();
+    }
     const Uint32 flags = g_window != nullptr ? SDL_GetWindowFlags(g_window) : 0U;
     const bool fullscreen = config.wm_option == ultramodern::renderer::WindowMode::Fullscreen ||
                             (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0U;
@@ -1835,6 +1947,10 @@ void dkr::runtime::platform::update_fullscreen_cursor(const void* raw_event) {
         }
     }
     g_cursor_was_fullscreen = fullscreen;
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__))
+    if (!event)
+        RefreshWindowGrip(g_window, fullscreen, focused, now, g_cursor_last_activity_ms);
+#endif
 
     const bool should_hide = fullscreen && focused && now - g_cursor_last_activity_ms >= kFullscreenCursorIdleMs;
     if (should_hide != g_cursor_hidden) {
@@ -1843,7 +1959,7 @@ void dkr::runtime::platform::update_fullscreen_cursor(const void* raw_event) {
     }
 }
 
-void dkr::runtime::platform::update_ui_gamepad_navigation() {
+void dkr::runtime::platform::update_ui_gamepad_navigation(bool reserve_camera) {
     ImGuiIO& io = ImGui::GetIO();
     const auto rail_button = [&](ImGuiKey key, bool down) {
         constexpr std::array<ImGuiKey, 6> keys{ImGuiKey_GamepadDpadUp,   ImGuiKey_GamepadDpadDown,
@@ -1860,8 +1976,16 @@ void dkr::runtime::platform::update_ui_gamepad_navigation() {
                                : negative == ImGuiKey_GamepadRStickLeft ? 2
                                                                         : 3;
         dkr::library_ui::record_navigation_axis(index, value);
+        if (reserve_camera)
+            value = 0.f;
         io.AddKeyAnalogEvent(negative, value < 0.F, std::max(-value, 0.F));
         io.AddKeyAnalogEvent(positive, value > 0.F, std::max(value, 0.F));
+    };
+    const auto triggers = [&](float left, float right) {
+        dkr::library_ui::navigation_triggers[0].store(left, std::memory_order_relaxed);
+        dkr::library_ui::navigation_triggers[1].store(right, std::memory_order_relaxed);
+        io.AddKeyAnalogEvent(ImGuiKey_GamepadL2, !reserve_camera && left > .1f, reserve_camera ? 0.f : left);
+        io.AddKeyAnalogEvent(ImGuiKey_GamepadR2, !reserve_camera && right > .1f, reserve_camera ? 0.f : right);
     };
     if (active_input_backend() == InputBackend::SDL3Native) {
         std::scoped_lock lock(g_platform_mutex);
@@ -1920,13 +2044,15 @@ void dkr::runtime::platform::update_ui_gamepad_navigation() {
                                32767.0F,
                            0.0F)
                 : 0.0F;
-        io.AddKeyAnalogEvent(ImGuiKey_GamepadL2, left_trigger > 0.10F, left_trigger);
-        io.AddKeyAnalogEvent(ImGuiKey_GamepadR2, right_trigger > 0.10F, right_trigger);
+        triggers(left_trigger, right_trigger);
         return;
     }
     std::scoped_lock lock(g_platform_mutex);
+    dkr::input::PollTiming timing;
     SDL_GameControllerUpdate();
+    timing.mark<0>("sdl2-launcher-poll");
     RefreshControllers(false);
+    timing.mark<1>("sdl2-launcher-inventory");
 
     SDL_GameController* controller = g_controllers[0];
     const bool connected = controller != nullptr;
@@ -1980,8 +2106,7 @@ void dkr::runtime::platform::update_ui_gamepad_navigation() {
                            32767.0F,
                        0.0F)
             : 0.0F;
-    io.AddKeyAnalogEvent(ImGuiKey_GamepadL2, left_trigger > 0.10F, left_trigger);
-    io.AddKeyAnalogEvent(ImGuiKey_GamepadR2, right_trigger > 0.10F, right_trigger);
+    triggers(left_trigger, right_trigger);
 }
 
 #endif
@@ -2027,11 +2152,31 @@ void queue_audio_output(const std::int16_t* samples, std::size_t sample_count, b
                     // emulated AI DMA state to DKR.
                     SDL_PauseAudioDevice(g_audio_device, 1);
                     g_audio_playback_started = false;
-                    const std::uint32_t maximum_cushion = online_audio ? 4U : 3U;
+                    if (online_audio)
+                        g_audio_restart.recover(g_audio_frequency);
+                    const std::uint32_t maximum_cushion = online_audio ? 5U : 3U;
                     g_audio_cushion_blocks = std::min(g_audio_cushion_blocks + 1U, maximum_cushion);
                     g_audio_prime_target_frames =
                         cushion_block_frames * static_cast<std::size_t>(g_audio_cushion_blocks);
                 }
+            }
+        }
+        if (online_audio) {
+            if (g_audio_playback_started)
+                g_audio_cushion_blocks =
+                    g_online_audio_clock.settle(g_audio_cushion_blocks, g_audio_frequency, submitted_frames);
+            g_audio_prime_target_frames = dkr::runtime::audio::online_prime_frames(
+                g_audio_frequency, g_audio_cushion_blocks, g_audio_callback_frames);
+            if (dkr::runtime::audio::stale_online_audio(queued_frames_before, g_audio_frequency, g_audio_cushion_blocks,
+                                                        g_audio_callback_frames)) {
+                // Only discard stale, already confirmed device PCM. Keep
+                // voice, source rate, guest DMA and the simulation intact.
+                SDL_PauseAudioDevice(g_audio_device, 1);
+                SDL_ClearQueuedAudio(g_audio_device);
+                g_audio_playback_started = false;
+                g_audio_restart.recover(g_audio_frequency);
+                std::fprintf(stderr, "[rollback][audio-output] resync queued-frames=%zu rate=%u\n",
+                             queued_frames_before, unsigned(g_audio_frequency));
             }
         }
         g_audio_swap_buffer.resize(sample_count);
@@ -2063,10 +2208,16 @@ void queue_audio_output(const std::int16_t* samples, std::size_t sample_count, b
             g_custom_music_buffer.assign(sample_count, 0.0F);
             dkr::runtime::custom_music::render(g_custom_music_buffer.data(), sample_count / 2U, g_audio_frequency);
         }
+        if (online_audio)
+            g_voice_duck_ramp.begin(dkr::runtime::audio::voice_ducking.target(std::chrono::steady_clock::now()),
+                                    g_audio_frequency);
+        else
+            g_voice_duck_ramp = {};
+        const float master = g_master_volume.load(std::memory_order_relaxed);
         for (std::size_t i = 0; i < sample_count; i += 2) {
             // RDRAM's 32-bit word swap leaves each native stereo pair in R,L
             // order. Restore conventional L,R order before sending it to SDL.
-            const float volume = g_master_volume.load(std::memory_order_relaxed);
+            const float volume = master * g_voice_duck_ramp.next() * g_audio_restart.next();
             const auto filtered = g_audio_equalizer.process(
                 static_cast<float>(samples[i + 1]) + (custom_music_active ? g_custom_music_buffer[i] : 0.0F),
                 static_cast<float>(samples[i]) + (custom_music_active ? g_custom_music_buffer[i + 1] : 0.0F));
@@ -2096,7 +2247,19 @@ void queue_audio_output(const std::int16_t* samples, std::size_t sample_count, b
             g_audio_swap_buffer[i] = static_cast<std::int16_t>(std::clamp(left, -32768L, 32767L));
             g_audio_swap_buffer[i + 1] = static_cast<std::int16_t>(std::clamp(right, -32768L, 32767L));
         }
-        const auto byte_count = static_cast<Uint32>(sample_count * sizeof(std::int16_t));
+        if (!online_audio || !g_audio_playback_started) {
+            g_online_audio_clock = {};
+        } else {
+            const int adjusted =
+                g_online_audio_clock.align(g_audio_swap_buffer, queued_frames_before, g_audio_frequency,
+                                           g_audio_prime_target_frames, g_audio_callback_frames);
+            static const bool trace = std::getenv("DKR_TRACE_AUDIO_CLOCK") != nullptr;
+            if (trace)
+                std::fprintf(stderr, "[audio-clock] queue=%zu rate=%u target=%zu submitted=%zu adjustment=%d\n",
+                             queued_frames_before, unsigned(g_audio_frequency), g_audio_prime_target_frames,
+                             submitted_frames, adjusted);
+        }
+        const auto byte_count = static_cast<Uint32>(g_audio_swap_buffer.size() * sizeof(std::int16_t));
         if (SDL_QueueAudio(g_audio_device, g_audio_swap_buffer.data(), byte_count) != 0) {
             std::fprintf(stderr, "[boot][audio] queue failed: %s\n", SDL_GetError());
         } else {
@@ -2336,6 +2499,8 @@ void dkr::runtime::platform::set_audio_frequency(std::uint32_t frequency) {
     g_audio_prime_target_frames = 0U;
     g_audio_cushion_blocks = 2U;
     g_audio_equalizer.reset();
+    g_voice_duck_ramp = {};
+    g_audio_restart = {};
     std::fprintf(stderr, "[boot][audio] device opened requested=%u actual=%d format=%04X channels=%u\n", frequency,
                  obtained.freq, obtained.format, obtained.channels);
 #else
@@ -2372,11 +2537,15 @@ void dkr::runtime::platform::poll_input() {
     }
     std::scoped_lock lock(g_platform_mutex);
     const bool sdl3_native = active_input_backend() == InputBackend::SDL3Native;
+    dkr::input::PollTiming timing;
     if (sdl3_native) {
         RefreshSdl3Controllers();
+        timing.mark<2>("sdl3-client-state");
     } else {
         SDL_GameControllerUpdate();
+        timing.mark<3>("sdl2-game-poll");
         RefreshControllers(false);
+        timing.mark<4>("sdl2-game-inventory");
     }
     // A confirm/back press used by the invitation must be released before
     // it can become racing input. Read the already refreshed physical state;
@@ -2708,6 +2877,16 @@ std::vector<dkr::runtime::platform::ControllerSummary> dkr::runtime::platform::c
     }
 #endif
     return summaries;
+}
+
+dkr::runtime::platform::PlayerControllerStatus dkr::runtime::platform::guest_accessory_status(std::size_t player) {
+#if defined(DKR_EXPERIMENTAL_RACE_TEST)
+    // The shared checkpoint is built in a temporary offline session. Match the
+    // browser's keyboard-only accessory layout even when an adapter reports four pads.
+    if (dkr_experimental_bootstrap_active())
+        return {};
+#endif
+    return player_controller_status(player);
 }
 
 dkr::runtime::platform::PlayerControllerStatus dkr::runtime::platform::player_controller_status(std::size_t player) {

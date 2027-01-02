@@ -253,6 +253,107 @@ void bootstrap_keys_survive_room_retirement() {
     check(online::hosting_mode(&guest) == 0, "bootstrap preservation does not leave a hosted room");
 }
 
+void official_start_is_one_request() {
+    auto& s = online::state();
+    s.ui.connected = s.ui.signed_in = true;
+    s.compatible = "1.0.22";
+    const auto start = online::Clock::now();
+    online::request_join("official-1", {}, false, {}, "us.v77");
+    check(s.ui.joining && s.ui.official_room == "official-1" && s.grid_timeout > start,
+          "a direct join has immediate feedback and a bounded initial wait");
+    const auto count = s.outbox.size();
+    const auto key = s.join_key.public_key;
+    online::request_join("official-1", {}, false, {}, "us.v77");
+    check(s.outbox.size() == count && s.join_key.public_key == key, "repeat clicks retain one reservation");
+    online::cancel_join();
+    check(!s.ui.joining && s.ui.official_room.empty() && s.grid_timeout == online::Clock::time_point{},
+          "cancel clears the pending room and timer");
+}
+void official_kart_review_is_scoped_to_one_join() {
+    auto& s = online::state();
+    s.ui.connected = s.ui.signed_in = true;
+    s.ui.connection_generation = ++s.channel;
+    s.compatible = "1.0.22";
+    online::Room row;
+    row.id = "official-2";
+    row.official = 2;
+    row.can_join = row.kart_pack = true;
+    row.compatibility = s.compatible;
+    s.ui.rooms = {row};
+    online::request_join(row.id, {}, false, {}, "us.v77");
+    check(!s.ui.joining, "a curated join must first review the karts");
+    int owner = 0, other = 0;
+    const std::string digest(online::karts::v77);
+    const auto join = [&] {
+        online::request_join(row.id, {}, false, {}, "us.v77", false);
+        check(s.ui.joining && s.outbox.back().at("activePack") == std::string(online::karts::archive),
+              "the reviewed archive is requested even without offline copies");
+        const online::secure::Key admission{9};
+        s.bootstrap = {{"code", "ABCD1"}, {"admission", online::secure::encode_key(admission)}, {"preReady", true}};
+        online::Bootstrap bootstrap;
+        check(online::take_bootstrap(&owner, bootstrap), "official admission transfers to the joining client");
+        const auto client = online::client_key(&owner);
+        check(online::take_official_ready(&owner, client.public_key) &&
+                  !online::take_official_ready(&owner, client.public_key),
+              "one official ready vote carries through once");
+    };
+    join();
+    check(!online::take_kart_consent(&other, digest), "a different session cannot use the review");
+    check(online::take_kart_consent(&owner, digest) == std::optional<bool>(false),
+          "approval preserves the session-only choice");
+    check(!online::take_kart_consent(&owner, digest), "a review cannot be reused");
+    join();
+    check(!online::take_kart_consent(&owner, std::string(online::karts::v80)) &&
+              !online::take_kart_consent(&owner, digest),
+          "a changed offer invalidates the review");
+    join();
+    ++s.ui.account_generation;
+    check(!online::take_kart_consent(&owner, digest), "changing accounts invalidates the review");
+    online::forget(&owner);
+}
+
+void official_catalogue_is_read_only() {
+    auto& s = online::state();
+    online::close_socket(s);
+    s.ui.signed_in = s.ui.connected = s.ui.enabled = true;
+    check(!online::request_catalogue("official-1", "us.v77"), "stock has no catalogue");
+    check(!online::request_catalogue("official-2", "other"), "only supported revisions may browse");
+    check(online::request_catalogue("official-2", "us.v77"), "request a single page");
+    check(!online::request_catalogue("official-3", "us.v80"), "one outstanding request");
+    check(!s.ui.joining && s.outbox.back()["type"] == "official_catalogue", "no join or download");
+    auto& page = s.ui.catalogue;
+    page.loading = false;
+    const auto raw = online::Json::parse(R"({"room":"official-2","revision":"us.v77","cursor":"","choices":[
+        {"items":[{"id":"item_a","version":"v1","kind":"character"},{"id":"item-b","version":"v2","kind":"course"}],
+        "downloadBytes":57}]})");
+    auto data = raw;
+    data["choices"][0]["items"][0]["title"] = "Racer One";
+    data["cursor"] = std::string(64, 'a');
+    check(online::read_catalogue(page, data) && page.choices.size() == 1 && page.choices[0].items.size() == 2,
+          "read a track and character page");
+    check(page.choices[0].items[0].title == "Racer One" && page.choices[0].items[1].title == "item-b",
+          "display the exact edition title with a stable fallback");
+    check(!online::read_catalogue(page, data), "reject a repeating cursor");
+    for (auto field : {"room", "revision", "cursor", "choices"}) {
+        data = raw;
+        data[field] = "invalid";
+        check(!online::read_catalogue(page, data), "unrelated or malformed response");
+    }
+    for (auto field : {"id", "version", "kind"}) {
+        data = raw;
+        data["choices"][0]["items"][1][field] = field == std::string("kind") ? "vehicle" : "../unsafe";
+        check(!online::read_catalogue(page, data), "invalid Library item");
+    }
+    data = raw;
+    data["choices"][0]["items"][1]["id"] = "item_a";
+    check(!online::read_catalogue(page, data), "duplicate item");
+    check(page.choices[0].bytes == 57 && !online::request_catalogue("official-3", "us.v77", true),
+          "malformed page cannot change the cursor or switch rooms");
+    check(online::request_catalogue("official-2", "us.v77", true), "request another page");
+    online::close_socket(s);
+    check(!s.ui.catalogue.loading && s.ui.catalogue.room.empty(), "reset on disconnect");
+}
+
 int main() try {
     bootstrap_keys_survive_room_retirement();
     close_and_rehost();
@@ -261,6 +362,9 @@ int main() try {
     client_publishes_social_membership();
     clients_receive_joining_progress();
     dynamic_delay_uses_the_authenticated_extension_dispatcher();
+    official_start_is_one_request();
+    official_kart_review_is_scoped_to_one_join();
+    official_catalogue_is_read_only();
     std::cout << checks << " directory lifecycle checks passed\n";
     return 0;
 } catch (const std::exception& error) {

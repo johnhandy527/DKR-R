@@ -306,6 +306,10 @@
         {
           "path": "patches/rt64/0042-include-algorithm-for-cpu-raster-fallback.patch",
           "sha256": "5c75e6111c395223612a1f84c07194b25d2b46eac1cf66bc96d8cab1e59ac573"
+        },
+        {
+          "path": "patches/rt64/0043-prepare-native-cpu-raster-pipelines.patch",
+          "sha256": "f1c2d21a01e0c3263dcd4d8bad9ad11c2a4d7348d26f23ad401a1d47c7fbd321"
         }
       ]
     },
@@ -418,6 +422,10 @@
         {
           "path": "patches/plume/0007-probe-required-d3d12-shader-model.patch",
           "sha256": "feab334e92d2e32c725b48ee0d4d344ea9553816e8f75844067b4cd3316f42ca"
+        },
+        {
+          "path": "patches/plume/0008-reserve-background-graphics-queue.patch",
+          "sha256": "61e8d58000ae45508578c13d63312109f7615bef5cc4b6c93dc8727636f82d6c"
         }
       ]
     },
@@ -562,6 +570,26 @@
       "sha256": "f6fb8a7c2ec16b35d48a3a036c3912037d383c0adcd6e385f3bb64b903cfa423"
     },
     {
+      "path": "patches/enhanced-water/dkr-pass-cache.patch",
+      "sha256": "fa97299296e2ac026936c385e9638b96c6e95b3b874648807a30565af0e9cc83"
+    },
+    {
+      "path": "patches/enhanced-water/dkr-shader-reuse.patch",
+      "sha256": "88d05bec86a63b68e1b6570c4983085127ce2de622b9c583e6bc76b7521a9d6c"
+    },
+    {
+      "path": "patches/enhanced-water/dkr-descriptor-safety.patch",
+      "sha256": "b7e1a862c31b0a46eec73cf4ea7f07a7c696147807deb1c3cf24fb21adba3f73"
+    },
+    {
+      "path": "patches/enhanced-water/dkr-upload-safety.patch",
+      "sha256": "f8872c5f97cdd2d1566b2187568549c7144552e911764b044a68b015a94b2240"
+    },
+      {
+        "path": "patches/enhanced-water/dkr-upload-view-lifetime.patch",
+        "sha256": "2f56870fe2341b83affb2061e4e568cccf22636f5984a86153865ea94b71582b"
+      },
+    {
       "path": "patches/enhanced-water/dkr-caustics-lowpass.patch",
       "sha256": "74412e8984e6fd469cb95ec77147170249b923e24f7302f414c3f8dc63dda81f"
     },
@@ -699,7 +727,7 @@
     },
     {
       "path": "patches/performance/runtime-vi-bootstrap.patch",
-      "sha256": "9e8a0bf597611f7bd21efd58af81cb9e4cf984269eb0351652fcd0ce2599521b"
+      "sha256": "44099e8368aa6307dda63725ccdd49af60542f55e73870fd7384dc787efbbea9"
     },
     {
       "path": "patches/performance/shader-cache-wait.patch",
@@ -734,6 +762,10 @@
       "sha256": "7627d7e5c22c173532092803eba6bd4f10674511d8f128fca052e0e0d9955f6b"
     },
     {
+      "path": "patches/rt64/staged/0022-clip-vulkan-rectangles.patch",
+      "sha256": "cf4c55b7d47deab610812a8e5169927d645e264034a7b5d45023712bda6a5a81"
+    },
+    {
       "path": "patches/rt64/staged/0018-batch-software-framebuffer-uploads.patch",
       "sha256": "18f1f2c94b48aa65e926e4fc839612571bc6318768f14494717bbe6365163d77"
     },
@@ -746,12 +778,20 @@
       "sha256": "137e207cbcaadcf467ed6e5cb240b234e47219ff91eee978e7ac74a4a3d29d5c"
     },
     {
+      "path": "patches/rt64/staged/rt64-delivery26.patch",
+      "sha256": "bf046e23e5714bf9f749a08b076e3f95b50ad4f3b0175769519d9e5ebb909456"
+    },
+    {
+      "path": "patches/rt64/staged/rt64-interpolation26.patch",
+      "sha256": "c805e525a63b1ba62fadb16e937f1ac6beb966958bf5c708cc050ee32e90a1fd"
+    },
+    {
       "path": "patches/rt64/staged/0021-trace-raster-workloads.patch",
       "sha256": "a4d988dd3bd88b091467b16f937253f8342550fb1600c0177da329654fdafb21"
     },
     {
       "path": "patches/rt64/staged/0015-warm-common-raster-keys.patch",
-      "sha256": "ffb9a59f02746817d2c46401ffed24ef1db1d66cfa59a2d0ae9f20fd9509df4c"
+      "sha256": "160701d59253696503e27a05e9248f3131db33f763d6236774a3bc4a10be558c"
     },
     {
       "path": "patches/rt64/staged/0011-raster-compile-wakeups.patch",
@@ -778,6 +818,30 @@
       "sha256": "4e4a812e12e7c35e5d9adc4025825bf0670c9df66432a449d21620024c28fb04"
     },
     {
+      "path": "patches/rt64/staged/0020-warm-replacement-images.patch",
+      "sha256": "a74ade69a5f22d8585a32a1b6570c3465f043a3a99d4e6af90579dcea2da7d3f"
+    },
+    {
+      "path": "patches/rt64/staged/0021-frame-textures.patch",
+      "sha256": "3c9f170cd2a765ddcc7d606c900bafeb81db1ce7222523e2b021d6980795053c"
+    },
+    {
+      "path": "patches/rt64/staged/0022-animation-residency.patch",
+      "sha256": "518308071cb18afdbc9c3f170b90a78060022931a57b640e51fc02d8231dd42b"
+    },
+    {
+      "path": "patches/rt64/staged/0022-animation-residency-android.patch",
+      "sha256": "26ad2503252383638c8f9bfa251f1a546757d50c1b932ff00cb73190d774b36e"
+    },
+    {
+      "path": "patches/rt64/staged/0023-water-frame-alias.patch",
+      "sha256": "8b1ca5f678cfbed80c6aeffd375691677fb52b52c6e39abbc1f85087d0f5b49e"
+    },
+    {
+      "path": "patches/rt64/staged/0024-opening-texture-fence.patch",
+      "sha256": "fd980c0aed11bf931c7dce6e2c2ac72331c72f83ebb18b9a3dfc37054b762b4c"
+    },
+    {
       "path": "patches/rt64/staged/0001-render-stability.patch",
       "sha256": "c9512ef3c2e5a7ce880fd9975553722f80c33478e151f42725a61c02924de1ba"
     },
@@ -800,6 +864,10 @@
     {
       "path": "patches/rt64/staged/0006-render-stability-apple.patch",
       "sha256": "468f54f25b14ddb3ab79bb4ee90f7a09444c2a1a1d68c170c716180e0ef401b5"
+    },
+    {
+      "path": "patches/rt64/staged/0018-framebuffer-snapshot-extent.patch",
+      "sha256": "1e1cb5994c980aab9842caa585f8fe2f7a959dd837c6def90173e02e8f8c5996"
     },
     {
       "path": "patches/rt64/texture-layer-mip-cache.patch",

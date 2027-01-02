@@ -129,6 +129,30 @@ class LauncherCopyTests(unittest.TestCase):
         inventory = json.loads((Path(__file__).with_name("launcher_copy_inventory.json")).read_text(encoding="utf-8"))
         self.assertLessEqual(set(SUPERSEDED), {entry["id"] for entry in inventory["entries"]})
 
+    def test_compact_graphics_controls(self):
+        values = literals(source("runtime_graphics_ui.inl").raw)
+        for retired in (
+            "Display, effects and scenery.",
+            "Advanced graphics",
+            "Restore original graphics",
+            "RESTORE ORIGINAL GRAPHICS",
+        ):
+            self.assertNotIn(retired, values)
+        for tab in ("Display", "Performance", "HUD & Camera", "Scenery", "Advanced"):
+            self.assertIn(tab, values)
+        self.assertIn("Original graphics restored. Modern settings kept.", values)
+        self.assertIn("UNDO", values)
+
+    def test_directory_pre_race_controls(self):
+        directory = source("directory_ui.inl").raw
+        self.assertIn('"Your controls · Player " + std::to_string(g_online_input_profile + 1)', directory)
+        self.assertIn('ImGui::OpenPopup("Before you race##directory")', directory)
+        self.assertIn("DrawOlSidebarReadiness(", directory)
+        sidebar = source("lobby_sidebar.inl").raw
+        self.assertIn('OlSelect("local-profile", "Your controls", &g_online_input_profile', sidebar)
+        self.assertIn('ImGui::OpenPopup("Your View##directory")', directory)
+        self.assertIn("DrawOlLocalView(", directory)
+
     def test_reviewed_inventory(self):
         inventory = json.loads((Path(__file__).with_name("launcher_copy_inventory.json")).read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(inventory["entries"]), 400)
@@ -139,6 +163,15 @@ class LauncherCopyTests(unittest.TestCase):
                 if entry["id"] in SUPERSEDED:
                     self.assertEqual(entry["verification"], "literal")
                     self.assertNotIn(entry["approved"], values, f"superseded ({SUPERSEDED[entry['id']]}) but present")
+                elif entry["id"] == "COPY-190":
+                    # The question and the current host policy share one button.
+                    self.assertEqual(entry["verification"], "literal")
+                    self.assertIn(entry["approved"] + "   ", values)
+                    self.assertRegex(
+                        source(entry["file"]).raw,
+                        re.escape(json.dumps(entry["approved"] + "   "))
+                        + r"\s*\+\s*choices\[std::clamp\(g_online_host_control,\s*0,\s*2\)\]",
+                    )
                 elif entry["verification"] == "literal":
                     self.assertIn(entry["approved"], values)
                 elif entry["verification"] == "removed":

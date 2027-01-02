@@ -1,15 +1,21 @@
-# DKR-R Online — v1.0.21
+# DKR-R Online — v1.0.22
 
 Open **DKR-R Online** in the existing launcher. Public/Friends browsing,
 Private/Public hosting, Discord sign-in and a total online count sit alongside
 the existing lobby controls. The [public lobby guide](PUBLIC_LOBBIES.md) also
 explains discovery and player activity on the portal.
 
-Player-hosted races support up to eight racers, minigames four players and
-Adventure two racers, boss races included. A spectator-capable lobby can also have eight spectators. Everyone
+Player-hosted races and Adventure support up to eight racers. Minigames use four active seats. A spectator-capable lobby can also have eight spectators. Everyone
 needs a complete installation, the same supported ROM revision, compatible
-gameplay rules and verified session mods. Starting with v1.0.20, compatible
-releases can share a network version even when package numbers differ.
+gameplay rules and verified session mods. The expanded protocol requires compatible builds.
+Use Compatibility Mode for v1.0.20 or v1.0.21 racers. It supports four racers.
+Desktop opens the included compatibility launcher. Choose the same public lobby
+number there. Web selects the engine when you choose the room.
+
+In an eight-racer field, the last winner alone picks the next track.
+The first pick and vehicle selection work as before. When syncing custom
+cars, the launcher checks vehicle packs for the individual karts the host
+enabled. Each kart must match the host exactly.
 Keep `assets` and private workers with the installation.
 
 ## Official or player-hosted?
@@ -323,16 +329,33 @@ Paks. Only confirmed rollback progress can persist. Watching and development
 sessions do not award gameplay achievements. See [Saves](SAVES.md),
 [Vehicles](VEHICLES.md) and [Magic Codes](MAGIC_CODES.md).
 
-Two-player Adventure retains its original shared hub and scene-specific
-controller topology. A one-viewport hub does not mean a player left. Three- or
-four-racer Adventure is not offered. Development tools need explicit consent
-and host authority and cannot silently turn an ordinary lobby into a debug session.
+### Eight-player Adventure
+
+Before creating a player-hosted lobby, turn on **Adventure** in **Host
+settings**. Set a capacity from two to eight racers, select your Online
+Adventure save and choose **Public** or **Private**. All participants need a
+matching expanded engine. The host's Adventure rule enables JOINTVENTURE for
+the whole group. You do not need to install or enter a separate Magic Code.
+The three official lobbies continue to offer track racing.
+
+- In the hubs, everyone drives. The leader opens doors and triggers events.
+  After an event the best-placed human takes the lead.
+- Races fill unused seats with computer drivers. In a boss event with eight
+  humans, the last-placed racer drives the boss. Any other human can beat it.
+- In battles, egg challenges and banana challenges, the leader and the
+  highest-placed remaining drivers take four seats. The rest watch this event.
+- With three or more humans, Adventure uses flat water. The separate
+  Joint Venture Splitscreen mod stays out of online sessions.
+
+Keep Adventure off for normal Tracks play. Compatibility Mode stays on the previous
+network format. Local multiplayer retains its existing Adventure rules.
 
 ## Local view and presentation
 
 **Your online view** offers **Original split-screen** or **My racer fullscreen**
 for eligible races, with local name/position labels, sizes and fading. Shared
-menus, results, cutscenes and Adventure hubs keep their normal layout. When
+menus and results keep their normal layout. In expanded Adventure, each
+driver gets their own view in the hubs. When
 ownership is incomplete, presentation falls back to the original view.
 
 Input profiles, texture packs, renderer settings and master volume stay local.
@@ -346,7 +369,51 @@ other racers. See [Graphics](GRAPHICS.md) and [Sound](SOUND.md).
 The website API provides worldwide discovery, account presence and bounded
 admission. PeerJS/STUN still establishes the existing direct WebRTC connection;
 Rollback carries the match. The website does not relay gameplay frames. There
-is no bundled TURN service, voice chat or universal NAT traversal.
+is no bundled TURN service or universal NAT traversal.
+
+### Online Adventure
+
+Use a player-hosted lobby for JOINTVENTURE. The host keeps the party save.
+The hub leader opens doors. After an ordinary race the best-placed human
+takes the lead. With eight human drivers the race waits for all eight to
+finish before awarding progress. Boss events and challenges have their
+own win conditions. Shared pictures follow the player after positions
+change. The HUD layout option also applies to each personal camera.
+
+### Race voice
+
+On desktop, open **Sound > Microphone** to pick a device or use the system
+default. Select **Test microphone** and speak. The meter runs for ten seconds
+or until you stop it, leave Sound or switch away from the launcher. Test audio
+stays on your device and is discarded. Switch to **Listen only** or turn voice
+off before testing. Use **Refresh devices** after connecting a headset.
+If a saved microphone is missing, select another device before speaking.
+
+Race chat and Proximity work in expanded lobbies, Adventure hubs and races.
+Everyone who opts in as a driver can hear you in the waiting lobby, even
+in Proximity. A yellow ring around a driver's overhead portrait indicates speech.
+Voice pauses during a scene change. A disconnect, a lost microphone or
+a change of account can require you to enable your microphone again.
+
+Voice starts off in every expanded room. Choose Race chat or Proximity to
+listen. You can mute individual drivers, change volume, or select push to talk
+or an open microphone. Use headphones to reduce echo. The Web Launcher asks
+for microphone permission only when you choose to speak.
+
+In game, Proximity fades with distance if either driver selects it. Only
+current drivers exchange audio. The room forwards short voice
+packets to eligible drivers. A busy connection drops audio before adding
+more voice traffic. Changing seats or leaving disconnects voice. Check the
+microphone indicator after a focus change or a race ends. Game recordings
+exclude voice. Compatibility Mode uses the original four-player protocol.
+
+### Vehicle bundles
+
+After you approve a lobby's mod list, the launcher can download a Library
+vehicle ZIP once and match individual karts by size and digest. It checks
+each required member and the prepared game resources before joining.
+A failed check keeps the driver out of the race. Public Lobby 1 stays
+stock. Check the room's pack label before joining Public Lobby 2 or 3.
 Restrictive firewalls/mobile networks can still block a direct route, and peers
 can see each other's public network addresses.
 
@@ -376,3 +443,31 @@ an invented completion percentage. Open Launcher or Escape/B uses the ordinary
 stop/end-match path. Later course transitions keep their existing presentation.
 Renderer creation can still cause a brief native window transition before the
 UI can draw. See [Launcher](LAUNCHER.md).
+
+### Driver pictures
+
+In expanded races, an available shared profile picture marks each human
+driver on the minimap. The same picture appears at the top right of that
+driver's character portrait on the Rankings screen. A gold ring marks
+your own driver. Unavailable or hidden pictures leave the game artwork
+visible. The thumbnail follows the driver occupying the seat, including
+a spectator who takes over.
+
+The launcher sends a small copy to the room, including spectators. You
+can disable profile picture sharing in your online profile. The Web
+Launcher also has a sharing control in the race voice panel. You can
+use it with voice off. Pictures stay out of replay data.
+
+### Public lobbies and player-hosted races
+
+Public Lobby 1, Public Lobby 2 and Public Lobby 3 keep their numbers across
+mode changes. Each runs one race at a time. Desktop v1.0.22 and Web follow
+a waiting Compatibility Mode group when the combined group fits and the ROM revisions
+match. Once a countdown starts, older clients wait until the current group
+releases the lobby. A full group never loses seats to a mode change.
+
+Player-hosted races use the host's connection. Choose **Public** for a
+listing or **Private** for code-only access. Set the number of racers and
+enable spectators before starting. Expanded racing supports up to eight
+racers and eight viewers. These sessions end when the host leaves. They
+do not use one of the three official slots.

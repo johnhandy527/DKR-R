@@ -3,6 +3,7 @@
 #include "netplay/session_links/registry.hpp"
 #include "netplay/session_links/menu_control.hpp"
 #include "start_gate.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -45,6 +46,44 @@ int main() {
         gate.launch.reset();
         check(start::needs_prepare(gate, 17, 3, 2, 11), "an absent launch is prepared");
     }
+    {
+        using namespace links::menu_control;
+        const std::array<unsigned, 8> controls{11, 22, 33, 44, 55, 66, 77, 88};
+        check(!track_picker(8, 0, true, false), "fresh lobby uses original controls");
+        const auto same = [](unsigned) { return true; };
+        check(!next_finisher(0, 0, 5, same), "no guide override on the first track");
+        std::array<unsigned, 8> places{0, 1, 2, 3, 4, 5, 6, 7};
+        do {
+            const auto order = finish_order(8, [&](unsigned p) { return places[p]; });
+            unsigned gone = 0;
+            for (unsigned rank = 0; rank < 8; ++rank) {
+                const auto p = unsigned(std::find(places.begin(), places.end(), rank) - places.begin());
+                check(next_finisher(order, gone, 5, same) == p + 1, "next present finisher gets control");
+                check(next_finisher(order, 0, 5, [&](unsigned i) { return !(gone & (1U << i)); }) == p + 1,
+                      "a replacement does not inherit a result");
+                gone |= 1U << p;
+            }
+            check(next_finisher(order, 0, 5, [](unsigned) { return false; }) == 5, "all seats rotated");
+        } while (std::next_permutation(places.begin(), places.end()));
+        check(next_finisher(0x14257368U, 0x81U, 4, [](unsigned p) { return p != 5; }) == 3,
+              "P8 left, P6 replaced, P3 chooses even when a lower finisher also left");
+        check(!track_picker(8, 9, true, false), "invalid winner ignored");
+        check(!track_winner(8, [](unsigned) { return 0; }), "ambiguous results ignored");
+        check(!track_winner(4, [](unsigned port) { return port; }), "minigames do not assign a winner");
+        check(!track_winner(8, [](unsigned p) { return p == 7 ? -1 : static_cast<int>(p); }),
+              "unfinished race does not assign a winner");
+        for (unsigned first = 0; first < 8; ++first) {
+            const unsigned winner = track_winner(8, [first](unsigned p) { return (p + 8 - first) % 8; });
+            check(winner == first + 1, "only first place earns the next track");
+            check(!track_picker(7, winner, true, false), "smaller lobbies unchanged");
+            check(!track_picker(8, winner, true, true), "vehicles remain independent");
+            check(!track_picker(8, winner, false, false), "other menus unchanged");
+            const unsigned picker = track_picker(8, winner, true, false);
+            for (unsigned p = 0; p < 4; ++p)
+                check(input(controls, picker - 1, p, true, 15) == (p ? 0U : controls[first]),
+                      "all eight ports route only the winner");
+        }
+    }
     std::array<unsigned, 4> pads{11, 22, 33, 44};
     for (unsigned host = 0; host < 4; ++host)
         for (unsigned guest = 0; guest < 4; ++guest) {
@@ -57,12 +96,52 @@ int main() {
                   "unassigned racing ports remain neutral");
         }
     {
-        links::menu_control::CreationPort outer(2);
+        using namespace links::menu_control;
+        for (unsigned taken = 0; taken < 255; ++taken) {
+            for (unsigned preferred = 0; preferred <= 8; ++preferred) {
+                const unsigned pick = vacant_character(preferred, taken);
+                check(pick < 8 && !(taken & (1U << pick)), "empty seats cannot take a confirmed character");
+            }
+        }
+        check(vacant_character(1, 255) == 8, "no available character fails closed");
+        {
+            PickerScope vacant(2, 1);
+            check(vacant_seats == 1, "confirmed reservation supplied to guest");
+            PickerScope ordinary(0, 1);
+            check(!vacant_seats, "ordinary parties do not have official reservations");
+        }
+        check(!vacant_seats, "no stale reservation on the next tick");
+        {
+            PickerScope hosted(0, 4);
+            check(!confirmed_picker && !vacant_seats && departed_drivers == 4,
+                  "private handoff stays out of official menus");
+        }
+        check(!departed_drivers, "hosted handoff cannot leak between games");
+        check(!valid_picker(2, 2, 2), "one remaining racer cannot continue");
+        check(!valid_picker(4, 12, 2), "disconnected seat cannot choose");
+        check(!valid_picker(4, 31, 2), "reject unknown seat");
+        check(!valid_picker(8, 255, 0), "reject missing picker");
+        for (unsigned first = 1; first <= 8; ++first) {
+            const unsigned mask = 255U ^ (1U << (first - 1U));
+            for (unsigned next = 1; next <= 8; ++next) {
+                check(valid_picker(8, mask, next) == (first != next), "only present racers can take over");
+                if (first == next)
+                    continue;
+                PickerScope handoff(next);
+                check(game_select_picker(first) == next, "confirmed successor selects the mode");
+                check(!game_select_picker(0), "player-hosted games retain their controls");
+            }
+            check(game_select_picker(first) == first, "handoff is scoped to this frame");
+        }
+        links::menu_control::CreationPort outer(2, 8);
+        check(links::menu_control::creating_game_select_owner() == 8, "Game Select can belong to racer eight");
         check(links::menu_control::creating_port() == 2, "owned construction captures the host port");
         {
             links::menu_control::CreationPort inner(3);
+            check(!links::menu_control::creating_game_select_owner(), "ordinary world has independent controls");
             check(links::menu_control::creating_port() == 3, "nested construction is scoped");
         }
+        check(links::menu_control::creating_game_select_owner() == 8, "Game Select owner restored");
         check(links::menu_control::creating_port() == 2, "nested construction restores its caller");
     }
     check(links::menu_control::creating_port() == 0, "ordinary world construction retains its original menu owner");

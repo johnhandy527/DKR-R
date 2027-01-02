@@ -1,4 +1,5 @@
 #include "../../src/game/netplay/owned_menu_policy.h"
+#include "../../src/game/netplay/jointventure_model_cache.h"
 #include "recomp.h"
 #include "funcs.h"
 #include "probe_eight.h"
@@ -122,7 +123,10 @@ static dkr_probe_native_state state;
    the renderer may replace it, or keep it, using its own immutable image. */
 void dkr_probe_mesh_begin(uint8_t* ram, recomp_context* ctx, dkr_owned_draw_event* e) {
     memset(e, 0, sizeof(*e));
-    if (!canonical_presentation || state.scene_unload_phase)
+    // The personal camera already selected and lit its model before this
+    // draw. Do not replace it later with a fast-shaded model whose reflective
+    // coordinates belong to another draw. Split views still need observation.
+    if (!canonical_presentation || state.scene_unload_phase || dkr_probe_local_pass_viewer() >= 0)
         return;
     const uint32_t object = (uint32_t)ctx->r5;
     const uint32_t dl = DKR_PROBE_REVISION == 77 ? 0x8011AE8CU : 0x8011B40CU;
@@ -1071,6 +1075,15 @@ static void draw_marker(uint8_t* rdram, gpr pointer, unsigned kind, unsigned tok
     draw_event(kind, (uint32_t)MEM_W(0, pointer), token);
 }
 static int owned_presentation_hook(const char* name, uint8_t* rdram, recomp_context* ctx) {
+    if (strcmp(name, "dkr_hud_dialogue_pass_begin") == 0)
+        dkr_probe_local_dialogue(rdram, (uint32_t)ctx->r4, 0);
+    else if (strcmp(name, "dkr_hud_dialogue_pass_end") == 0)
+        dkr_probe_local_dialogue(rdram, 0, 1);
+    // Select the model before the isolated one-camera draw shades its vertices
+    // and emits its material list. Rebuilding a different LOD after the draw
+    // otherwise alternates fast and fancy lighting as the distance changes.
+    if (strcmp(name, "dkr_apply_maximum_racer_detail") == 0 && dkr_probe_local_pass_detail())
+        return dkr_probe_full_detail_hook(name, rdram, ctx);
     if (strcmp(name, "dkr_presentation_object_begin") == 0) {
         const uint32_t view = DKR_PROBE_REVISION == 77 ? 0x8011B0B4U : 0x8011B634U;
         // At this pinned site a0 is already the trace category (2). The
@@ -1416,6 +1429,9 @@ unsigned dkr_probe_draw_raw(dkr_owned_draw_event* out, unsigned from, unsigned c
 unsigned dkr_probe_draw_now(void) {
     return draw_invalid ? 0U : draw_count;
 }
+int dkr_probe_draw_invalid(void) {
+    return draw_invalid != 0;
+}
 void dkr_probe_draw_append(const dkr_owned_draw_event* events, unsigned count) {
     for (unsigned i = 0; i < count; ++i)
         parity_emit(&events[i]);
@@ -1431,6 +1447,10 @@ void dkr_probe_full_detail_camera(uint8_t* ram, struct recomp_context* context) 
     (void)ram;
     if (DKR_PROBE_HAS_FULL_SCENES && (state.restore_multiplayer_music & DKR_PROBE_POLICY_FULL_DETAIL))
         context->r2 = 0; /* VIEWPORT_LAYOUT_1_PLAYER */
+}
+/* The same host rule for render_scene's sky (probe_jointventure.cpp full_detail_sky). */
+int dkr_probe_full_detail_active(void) {
+    return DKR_PROBE_HAS_FULL_SCENES && (state.restore_multiplayer_music & DKR_PROBE_POLICY_FULL_DETAIL) != 0;
 }
 dkr_probe_native_state dkr_probe_native_capture(void) {
     return state;
@@ -1454,6 +1474,10 @@ int dkr_probe_native(const char* name, uint8_t* ram, struct recomp_context* cont
         return 0;
     if (offline) {
         if (DKR_PROBE_HAS_FULL_SCENES && canonical_presentation && owned_presentation_hook(name, ram, context))
+            return 0;
+        // JOINTVENTURE (probe_jointventure.cpp): hubs and boss arenas keep their
+        // one-player objects with every human in them.
+        if (DKR_PROBE_HAS_FULL_SCENES && canonical_presentation && dkr_probe_jv_policy_hook(name, ram, context))
             return 0;
         // Host "Full detail" rule: the same canonical values on every peer,
         // checked before the identity fallback below neutralises these hooks.
@@ -1834,7 +1858,8 @@ int dkr_probe_native(const char* name, uint8_t* ram, struct recomp_context* cont
                     header >= 0x80000000U && header <= 0x807FFFA0U &&
                     dkr_probe_diagnostic_read(ram, header + 0x30, 2, &flags) && (flags & 0x40U) &&
                     dkr_probe_diagnostic_read(ram, a[8], 1, &time_trial) && !((flags & 0x20U) && time_trial) &&
-                    dkr_probe_diagnostic_read(ram, object + 0x48, 2, &behaviour) && !behaviour &&
+                    dkr_probe_diagnostic_read(ram, object + 0x48, 2, &behaviour) &&
+                    (behaviour == 0 || behaviour == 2) &&
                     dkr_probe_diagnostic_read(ram, header + 0x53, 1, &model_type) && model_type == 1)
                     scenery_observer(scenery_user, ram, object, state.presentation.scene, a[4]);
             }
@@ -1872,6 +1897,16 @@ static void dkr_probe_memory_report(dkr_memory_view g, const char* reason, uint3
     }
     fflush(stderr);
 }
+static uint32_t stock_cache_limit(uint8_t* ram, unsigned kind) {
+    const uint32_t capacities[4] = {700, 100, DKR_JV_STOCK_CELLS, 100};
+    uint32_t slot = 0, table = 0;
+    if (kind == 2 && DKR_PROBE_HAS_FULL_SCENES &&
+        dkr_probe_diagnostic_read(ram, DKR_EIGHT_BLOCK + DKR_JV_MODEL_SLOT, 4, &slot) && slot &&
+        dkr_probe_jv_active(ram) && dkr_probe_diagnostic_read(ram, slot, 4, &table) && table == DKR_JV_MODEL_TABLE)
+        return DKR_JV_MODEL_CELLS;
+    return capacities[kind];
+}
+
 uint64_t dkr_probe_native_args(const char* name, uint8_t* ram, struct recomp_context* context, const uint64_t* args,
                                unsigned count) {
     (void)ram;
@@ -2002,12 +2037,10 @@ uint64_t dkr_probe_native_args(const char* name, uint8_t* ram, struct recomp_con
         if (count == 2 && args[0] < 3 && args[1] <= UINT32_MAX && strcmp(name, "dkr_legacy_course_component") == 0)
             return args[1];
         if (count == 1 && args[0] < 4 && strcmp(name, "dkr_legacy_asset_cache_capacity") == 0) {
-            const uint32_t capacities[4] = {700, 100, 70, 100};
-            return capacities[args[0]];
+            return stock_cache_limit(ram, (unsigned)args[0]);
         }
         if (count == 2 && args[0] < 4 && strcmp(name, "dkr_legacy_asset_cache_guard") == 0) {
-            const uint32_t capacities[4] = {700, 100, 70, 100};
-            if (args[1] < capacities[args[0]])
+            if (args[1] < stock_cache_limit(ram, (unsigned)args[0]))
                 return 0;
             dkr_probe_block("asset-cache-overflow");
         }

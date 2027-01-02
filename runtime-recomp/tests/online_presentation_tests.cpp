@@ -2,6 +2,7 @@
 #include "online_presentation/test_receive_delay.hpp"
 #include "online_stability/battle_view.hpp"
 #include "online_view_policy.hpp"
+#include "netplay/session_chat/race_faces.hpp"
 #include <cassert>
 #include <iostream>
 #include <thread>
@@ -67,6 +68,36 @@ void own_view_labels() {
 } // namespace
 
 int main() {
+    {
+        namespace faces = dkr::faces;
+        auto& shown = dkr::runtime::online_presentation::presentation_tick;
+        faces::Layout hub{};
+        hub.personal = true;
+        for (unsigned i = 0; i < faces::Slots; ++i)
+            hub.dots[i] = {float(i), 42.f, true};
+        shown = true;
+        faces::publish(hub);
+        shown = false;
+        faces::publish({}); // A simulated tick without the local camera.
+        auto previous = faces::layout();
+        for (unsigned i = 0; i < faces::Slots; ++i)
+            assert(previous.personal && previous.dots[i].valid && previous.dots[i].x == float(i));
+        shown = true;
+        faces::publish({}); // A displayed menu clears the map immediately.
+        assert(!faces::layout().dots[7].valid);
+        shown = false;
+        dkr::runtime::online_view::BadgeLift lift;
+        for (auto rows : {2U, 1U, 2U, 0U, 0U}) {
+            lift.next_picture();
+            assert(lift.resolve(rows) == 2);
+        }
+        lift.next_picture();
+        assert(lift.resolve(0) == 0);
+        assert(lift.resolve(3) == 3);
+        lift.next_picture();
+        lift.next_picture();
+        assert(lift.resolve(0) == 0);
+    }
     namespace p = dkr::online_presentation;
     std::array<std::uint64_t, 16> histogram{};
     histogram[7] = 95;
@@ -115,6 +146,25 @@ int main() {
                 const auto plan = focus_plan(dkr::runtime::online_view::plan(session, rows), decision, owner, true,
                                              dkr::runtime::online_view::Labels::NameAndPosition, 100);
                 assert(plan.eligible && plan.focus && plan.owner == owner && plan.layout == players - 1);
+                const float midpoint = players == 2 ? 160.F : (owner & 1U) ? 208.F : 103.F;
+                assert(midpoint + dkr::runtime::online_view::wrong_way_offset(players - 1, owner) == 160.F);
+                assert(midpoint + wrong_way_offset(plan) == 160.F);
+                using dkr::runtime::online_view::lap_stop;
+                const bool right = owner & 1U;
+                const bool pair = players == 2;
+                assert(lap_stop(players - 1, owner, 29, pair ? -31 : right ? 50 : -100) == -41);
+                assert(lap_stop(players - 1, owner, 30, pair ? -16 : right ? 60 : -90) == -21);
+                assert(lap_stop(players - 1, owner, 30, pair ? 41 : right ? 100 : -50) == 51);
+                assert(lap_stop(players - 1, owner, 31, pair ? 27 : right ? 91 : -59) == 32);
+                assert(lap_stop(players - 1, owner, 30, 0) == 0);
+                assert(lap_stop(players - 1, owner, 28, -90) == -90);
+                assert(lap_stop(3, 4 + owner, 30, -90) == -90);
+                auto split = plan;
+                split.focus = false;
+                assert(wrong_way_offset(split) == 0.F);
+                auto fullscreen = plan;
+                fullscreen.own_view = true;
+                assert(wrong_way_offset(fullscreen) == 0.F);
             }
             if (players == 3) {
                 events[4] = events[3];

@@ -1,14 +1,192 @@
 # DKR-R changelog
 
-## Unreleased
+## 1.0.29
 
-This version cannot play online with v1.0.21 or earlier.
+[Release notes](docs/releases/1.0.29/RELEASE-NOTES.txt) · [Track Lab guide](docs/TRACK_LAB.md)
+
+### Multiplayer
+
+- Let each Adventure player choose a vehicle at Taj while the rest of the party keeps driving. Accept world keys from any racer and use the leader's camera during hub cinematics.
+- Keep individual view preferences with up to four active views. Assign the boss to the last-placed human only in an eight-human field.
+- Transfer a disconnected guest's racer to the CPU after the remaining players agree on a checkpoint. Preserve lap times and suppress a second starting signal on handover.
+- Offer eligible returning players a choice of rejoining immediately or after the race in private Adventure. Losing the host still ends the session.
+- Improve spectator playback during catch-up and retain continuous spectator feeds where possible during a seat change.
+- Require matching v1.0.29 expanded clients and US game revisions.
+
+### Launcher and graphics
+
+- Add Player Stats with local activity and separate choices for account sync, community totals and platform sharing.
+- Add scenery placement, 3D model creation, UV editing, vertex painting and per-camera billboards to the [desktop Track Lab](docs/TRACK_LAB.md). Resolve supported ROM sprites locally during races and replays.
+- Let players dismiss failed downloads, collapse texture filters and review changed Custom Magic Code settings. Restore keyboard focus when reopening a code.
+- Require a fresh 800 ms hold on B or Escape to cancel startup. Exclude known non-Valve controllers from the Steam Deck gyro fallback.
+- Improve offline Modern rendering of mesh-only Tune-Up profiles, foliage, translucent materials and compatible custom vehicle parts.
+
+## 1.0.28
+
+[Release notes](docs/releases/1.0.28/RELEASE-NOTES.txt)
+
+- Introduced the redesigned launcher, opened desktop Track Lab to players and updated fullscreen, startup and multiplayer rendering.
+- Improved handling of interrupted Windows updates and temporarily locked files.
+
+## 1.0.27
+
+[Release notes](docs/releases/1.0.27/RELEASE-NOTES.txt)
+
+- Restore the previous Linux Vulkan path and keep streamed texture metadata consistent with the selected image.
+- Give animated sprites and active water frames priority in the existing cache. Recover HD water sooner after eviction.
+- Keep water replacements available even when the pack omits some frames.
+
+## 1.0.26
+
+[Release notes](docs/releases/1.0.26/RELEASE-NOTES.txt)
+
+- Reduce repeated rollback work during rapid A tapping and improve input delivery after packet loss.
+- Show platform badges in lobbies and adjust lap banners and lighting in My Racer Fullscreen.
+- Add voice ducking, improve audio buffering and fade playback back in after interruptions.
+- Add V-Sync controls and Windowed Borderless, improve shader preparation and cache texture replacements.
+- Restore controller focus in confirmation menus and return to the launcher with Exit ROM during offline play.
+- Respect replay HUD settings, reuse replay buffers and support bundled model assets in compatible code mods.
+- Guard Direct3D 12 descriptor allocation failures and fix Linux migration of legacy mod settings.
+
+## 1.0.25
+
+[Release notes](docs/releases/1.0.25/RELEASE-NOTES.txt)
+
+- Import PNG textures and rigid GLB meshes in the SDK 2.2 visual assets preview.
+- Restore the lateral position of a collapsed stock wheel during drawing when the other mounts agree.
+- Retry unanswered initial lobby offers and improve automatic input timing during race starts and rollback.
+- Restore local multiplayer music in public races without changing shared game state.
+- Discard rejected display lists, bound transient buffers and stop on failed GPU uploads.
+- Reserve more texture memory headroom and avoid worker wake-ups for small uploads.
+- Reuse equivalent shader variants and respect CPU affinity when sizing renderer workers.
+- Reuse live split rows, refine presentation timing and fit the initial window to smaller displays.
+
+## 1.0.24
+
+[Release notes](docs/releases/1.0.24/RELEASE-NOTES.txt)
+
+- Use a temporary Memory Pak at startup in expanded public lobbies so
+  different controller settings no longer cause a Memory Pak mismatch.
+- Show pending public joins in the desktop launcher with a cancel option
+  and a timeout for unacknowledged requests.
+
+## 1.0.23
+
+[Release notes](docs/releases/1.0.23/RELEASE-NOTES.txt)
+
+- Talk in expanded lobbies and keep chatting in game. A yellow ring around
+  a driver's overhead picture shows when they're speaking.
+- Keep public lobbies running when a join is cancelled during admission.
+
+- Review the 13 custom karts before joining or spectating in Public Lobby 2
+  or 3. Choose whether to keep a copy for offline play.
+- Join public lobbies directly after any pack review. Ready up in the lobby.
+  The service gives active connections more time to finish setup.
+- Public Lobby 1 stays stock. Network compatibility with v1.0.22 is unchanged.
+- Open Events beside Overlays in DKR-R Online to schedule sessions,
+  RSVP, comment and get reminders. Quick Race
+  sends a joinable alert to other signed-in players.
+- Share time-limited Desktop and Web invites. Discord activity is opt-in.
+- Choose Adventure or Tracks in game in expanded player-hosted rooms.
+- Improve vehicle shadows on both US revisions. Apply the Side B Speedway
+  handling fix automatically during ordinary offline play.
+- Smooth online minimap badges and load the achievement sound asynchronously.
+
+## 1.0.22
+
+[Release notes](docs/releases/1.0.22/RELEASE-NOTES.txt)
+
+- On desktop, choose a microphone in Sound and test its level privately for
+  ten seconds. The meter sends no audio to other players.
+- Race Voice fits under Lobby Chat. Each eligible public room has its own
+  Compatibility Mode switch beside Join or below it in narrow windows.
+- Quitting during the seven seconds after a Time Trial finish now saves
+  exactly one input per completed update so the recording can be replayed.
+
+Desktop and Web support expanded public lobbies and four-player Compatibility Mode for v1.0.20 and v1.0.21. Linux and Steam Deck include both modes in one AppImage.
+
+- All three public lobbies use one Join button. In expanded play, choose
+  Adventure or Tracks after character select. All doors are unlocked.
+  Personal Adventure files stay separate.
+- Each of the three public lobbies runs one race at a time. Older players
+  can join a four-player game without interrupting an expanded race in progress.
+  Player-hosted races can be listed publicly or joined with a private code.
+- Thanks to leite-matheus, a player can now host an online JOINTVENTURE
+  Adventure with two to eight drivers using matching expanded builds.
+  Each driver has their own hub camera. The best finisher leads the next
+  event. With eight humans, the last driver pilots the boss. Four drivers
+  play each battle, egg or banana challenge while the others watch.
+- In expanded races, a spectator and a connected driver can choose
+  each other within 20 seconds to trade places. Both stay in the race.
+  The driver becomes a spectator after everyone confirms the same frame.
+  A vacant seat stays reserved during the reconnect window.
+- Windows and Linux have optional stereoscopic 3D in Modern graphics
+  for local single-player hardware rendering. Choose Side by side for
+  a compatible display or Red/cyan for glasses. Adjust separation and
+  convergence to taste. Rendering two views increases GPU load. Menus,
+  online play, split screen and replay exports remain in 2D.
+- Ordinary Adventure races with eight human drivers wait for all eight
+  to finish before the award and return to the hub. Boss races and
+  challenges keep their own win conditions.
+- Fit to Window now places the race timer, counters and hub portrait
+  inside each driver's own fullscreen view, keeping their proportions.
+- In expanded Tracks and Adventure, shared profile pictures appear beside
+  on-screen driver names, including in the hub. Drivers can use Race chat
+  or Proximity in Adventure. Voice starts off.
+- Public Lobby 1 stays stock. Expanded Lobbies 2 and 3 offer the approved
+  13-kart pack for review. The Library checks this pack first and verifies
+  each selected kart. Compatibility Mode uses stock rooms.
+- Importing guest achievements needs your confirmation. A synced reset
+  keeps your saves and blocks old device progress from returning.
+- Desktop skips obsolete framebuffer snapshots when changing scene size.
+- Host / Quick Join uses your profile name. Sign in with Discord to sync
+  your achievements. You can import your own device badges and reset
+  synced progress independently of your saves.
+- Players can share individual public runs from the website leaderboard.
+- Shared driver pictures appear on the minimap in expanded races and as
+  small bubbles on the upper right of the Rankings portraits. Your own
+  picture has a gold ring. Hidden or unavailable pictures use game artwork.
+- Added optional voice for drivers in expanded races. Choose Race chat or
+  Proximity, listen only, hold a key or controller button to talk, or enable
+  an open microphone. You can adjust the volume or mute individual racers.
+  Voice starts off. It stays out of replays and four-player compatibility sessions.
+- Sync with Host now checks Library bundles for individual custom karts in
+  expanded play and Compatibility Mode. Each selected kart and the prepared
+  game resources must match. You can decline before downloading.
+- Public Lobby 1 stays stock. Lobbies 2 and 3 can offer a curated pack in
+  expanded mode. Check the pack label before joining.
+- During busy frames, the launcher can skip a picture to give the simulation
+  time to catch up. It still processes each game update.
+- Improved validation of stock minimap markers during online play (#231).
+- Imported music can keep its pitch when the final lap speeds up in offline
+  races. The mixer falls back if a recording cannot be prepared (#232).
+- Added an optional Top Four portrait display for offline racing (#233).
+- Updated renderer build support, including the CMake prerequisite in #226.
+- In a full eight-racer field, the last race winner controls the next track
+  choice. The first selection and each driver's vehicle controls are unchanged.
+- All eight human racers can finish before the results screen. The separate
+  display camera and reduced copying keep simulation work off the display path.
+- Spectators can watch an ongoing expanded session and request an open seat.
+  A seat change waits for a safe handover. It does not restart the race.
+- Sync with Host checks vehicle packs for the exact enabled cars. A pack
+  can supply multiple karts in one download. Matching cached files are reused.
+- The lobby keeps the connection active while it verifies and prepares mods.
+  Character downloads run in parallel with a shared transfer budget.
+- Full Game recordings include graphics settings for replay verification.
+  New video captures move the input display and continue for about five
+  seconds after the finish. The extra time does not change the leaderboard.
+- The Mod Library website now lets you share a published race, lap or Full
+  Game result by link. Standings are refreshed when the link opens.
 
 - Race with up to eight players in player-hosted lobbies. With five or more, everyone sees their own racer full screen, with the single-player HUD and minimap.
 - All eight players pick a character, modded ones included, and a vehicle. The game waits until everyone has confirmed. Rankings list every player.
 - Minigames keep four players. Players 5 to 8 watch that one and race again after it.
 - Added **Full detail**, a host rule that gives every racer the single-player models, scenery, draw distance and chase camera.
 - **My racer fullscreen** now shows the other racers' names, uses the single-player HUD and copies far less memory per frame.
+- Results, cup standings and the next race retain racers five through eight.
+- GameCube adapters no longer cause mismatched starting states when desktop and browser players race together.
+
+Thanks to leite-matheus for [#229](https://github.com/ThatGuyMcd/DKR-R/pull/229) and [#230](https://github.com/ThatGuyMcd/DKR-R/pull/230).
 
 ## 1.0.21
 
@@ -470,7 +648,7 @@ See the [release notes](docs/releases/1.0.17/RELEASE-NOTES.txt) for details.
   and renderer submission when checking online performance.
 - Fixed profile pictures flickering back to initials when the image cache fills.
   Ready pictures no longer draw the initial underneath, including when dimmed.
-  Classic client cards also resolve the right picture and friend controls.
+  Compatibility Mode client cards also resolve the right picture and friend controls.
 - Fixed client lobby cards staying on Checking Route. Route labels now use the
   host's current player slots when the lobby payload has no peer IDs.
 - Tidied the chat entry so the keyboard button sits beside the message box.

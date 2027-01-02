@@ -1,5 +1,6 @@
 #pragma once
 #include "../atomic_snapshot.hpp"
+#include "stereo.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,12 +31,15 @@ struct Settings {
     Aspect aspect = Aspect::Window;
     int height = 0; // Zero matches the content area; -1 preserves old integer scaling.
     int legacy_downsample = 1;
+    Stereo stereo{};
     bool operator==(const Settings&) const = default;
 };
 inline Settings preference;
 inline bool loaded = false;
 inline dkr::runtime::AtomicSnapshot<const Settings> published{std::make_shared<const Settings>()};
 inline std::atomic<unsigned> output_width{1280}, output_height{720};
+// Only the display owner can attest an applied expanded world viewport.
+inline std::atomic<bool> active_wide_16_9{false};
 inline constexpr unsigned DimensionLimit = 8192;
 inline constexpr int MinimumAccurateScale = 1;
 inline constexpr int MaximumAccurateScale = 4;
@@ -49,6 +53,7 @@ inline Settings normalise(Settings s) {
     if (s.height < -1 || s.height > 4320 || (s.height > 0 && s.height < 240))
         s.height = 0;
     s.legacy_downsample = std::clamp(s.legacy_downsample, 1, 8);
+    s.stereo = bounded(s.stereo);
     return s;
 }
 inline void publish() {
@@ -56,7 +61,13 @@ inline void publish() {
     published.store(std::make_shared<const Settings>(preference));
 }
 inline bool load(std::string_view key, int value) {
-    if (key == "display_aspect")
+    if (key == "display_stereo")
+        preference.stereo.mode = StereoMode(value);
+    else if (key == "display_stereo_separation")
+        preference.stereo.separation = value;
+    else if (key == "display_stereo_convergence")
+        preference.stereo.convergence = value;
+    else if (key == "display_aspect")
         preference.aspect = Aspect(value);
     else if (key == "display_height")
         preference.height = value;
@@ -71,7 +82,10 @@ inline bool load(std::string_view key, int value) {
 template <class Stream> void save(Stream& out) {
     out << "display_aspect=" << int(preference.aspect) << '\n'
         << "display_height=" << preference.height << '\n'
-        << "display_legacy_downsample=" << preference.legacy_downsample << '\n';
+        << "display_legacy_downsample=" << preference.legacy_downsample << '\n'
+        << "display_stereo=" << int(preference.stereo.mode) << '\n'
+        << "display_stereo_separation=" << preference.stereo.separation << '\n'
+        << "display_stereo_convergence=" << preference.stereo.convergence << '\n';
 }
 inline void migrate(int resolution, int aspect, int downsample) {
     if (loaded)
@@ -109,7 +123,10 @@ inline Resolved resolve(Settings s, unsigned width, unsigned height) {
     width = std::max(1U, width);
     height = std::max(1U, height);
     const auto a = ratio(s, width, height);
-    const unsigned fitted = std::max(1U, unsigned(std::min(double(height), double(width) / a)));
+    // Match window already has an exact height. Dividing by the computed
+    // ratio can truncate an entire scanline (1196 x 800 becomes 1195 x 799).
+    const unsigned fitted =
+        s.aspect == Aspect::Window ? height : std::max(1U, unsigned(std::min(double(height), double(width) / a)));
     unsigned h = s.height > 0 ? unsigned(s.height) : s.height == -1 ? std::max(1U, (height + 239) / 240) * 240 : fitted;
     // Bound allocations by the admitted render target size, independently of
     // the monitor's modes. A fixed 4K choice remains 4K on a 1080p output.

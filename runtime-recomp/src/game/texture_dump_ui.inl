@@ -198,13 +198,9 @@ void DrawDumpPreviewCard(const dumping::Thumbnail& item, float width) {
          166.F, kSetMuted);
     line(detail, item.preview_error.empty() ? item.status : "Preview unavailable", 190.F,
          item.preview_error.empty() ? kSetMuted : kSetWarm);
-    if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(at, end) && dkr::runtime::ui::begin_dialog_tooltip()) {
-        ImGui::PushTextWrapPos(320.F);
-        ImGui::TextUnformatted(item.name.c_str());
-        if (!item.preview_error.empty())
-            ImGui::TextWrapped("%s", item.preview_error.c_str());
-        ImGui::PopTextWrapPos();
-        ImGui::EndTooltip();
+    if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(at, end)) {
+        const std::string detail = item.preview_error.empty() ? item.name : item.name + "\n" + item.preview_error;
+        dkr::runtime::ui::show_tooltip(detail, at, end);
     }
 }
 void RequestDumpPage(const std::filesystem::path& folder, unsigned page, bool reload = false) {
@@ -551,6 +547,12 @@ void DrawTextureDumping(float width) {
     --g_settings_regular_labels;
 }
 void DrawTexturesPage(float width, bool embedded = false) {
+    if (!embedded)
+        DrawPageHeading("TEXTURE PACKS");
+    if (dkr::runtime::enhancements::modern_presentation_enabled())
+        DrawTexturePackToolbar(width);
+    // Keep the shared controls fixed and scroll packs and dump tools together.
+    PageScrollBody results("##texture-results", dkr::library_ui::TexturesSection, width, embedded);
     DrawTexturesPageWithoutDump(width, embedded);
     DrawTextureDumping(width);
 }

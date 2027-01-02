@@ -385,9 +385,8 @@ bool BeginWidget(std::uint8_t* rdram, std::uint32_t holder, dkr::runtime::hud::W
                              : 4.0F / 3.0F;
     const bool v80 =
         dkr::runtime::revision_addresses::current().CurrentHud == dkr::runtime::revision_addresses::kUsV80.CurrentHud;
-    const auto mode = aspect > 4.0F / 3.0F && dkr::runtime::time_trial::watching()
-                          ? dkr::runtime::hud::LayoutMode::FitToViewport
-                          : state.mode;
+    const auto mode =
+        dkr::runtime::hud::widget_layout_mode(state.mode, aspect, dkr::runtime::time_trial::exporting_video());
     const auto transform = dkr::runtime::hud::reference::transform(
         mode, aspect,
         dkr::runtime::hud::reference::anchor(element, widget, g_scenario, g_frame_layout == 1, g_general_pass_active,
@@ -946,7 +945,7 @@ extern "C" void dkr_refresh_combined_accessories(std::uint8_t* rdram, recomp_con
     std::array<bool, 4> connected{};
     std::array<bool, 4> rumble_capable{};
     for (std::size_t port = 0; port < 4; ++port) {
-        const auto status = dkr::runtime::platform::player_controller_status(port);
+        const auto status = dkr::runtime::platform::guest_accessory_status(port);
         assigned[port] = status.assigned;
         connected[port] = status.connected;
         rumble_capable[port] = status.rumble;

@@ -37,7 +37,7 @@ void* sdl_window();
 bool handle_window_shortcut(const void* event, bool renderer_active);
 void toggle_fullscreen(bool renderer_active);
 void update_fullscreen_cursor(const void* event = nullptr);
-void update_ui_gamepad_navigation();
+void update_ui_gamepad_navigation(bool reserve_camera = false);
 void pump_input_backend_events();
 #endif
 
@@ -120,6 +120,7 @@ struct ControllerMappingProgress {
 
 std::vector<ControllerSummary> connected_controllers();
 PlayerControllerStatus player_controller_status(std::size_t player);
+PlayerControllerStatus guest_accessory_status(std::size_t player);
 PlayerInputPreview player_input_preview(std::size_t player);
 controllers::AssignmentMode controller_assignment_mode();
 void set_controller_assignment_mode(controllers::AssignmentMode mode);

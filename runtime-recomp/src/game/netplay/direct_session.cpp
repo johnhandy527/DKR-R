@@ -1,5 +1,9 @@
 #include "setup_policy.hpp"
+#include "netplay/observer_message.hpp"
 #include "netplay/session_chat/chat.hpp"
+#include "netplay/session_chat/voice.hpp"
+#include "netplay/session_chat/race_faces.hpp"
+#include "netplay/session_chat/platform.hpp"
 #include "netplay/session_chat/owner_glue.hpp"
 #include "netplay/session_chat/settings.hpp"
 #include "netplay/peer_relay/owner_glue.hpp"
@@ -8,6 +12,7 @@
 #include "netplay/session_links/transport.hpp"
 #include "start_cancel_message.hpp"
 #include "online_stability/qualification_delivery.hpp"
+#include "online_stability/viewer_checkpoint.hpp"
 #include "../policy.hpp"
 #include "../owner_state.hpp"
 #include "../online_stability/control.hpp"
@@ -222,6 +227,10 @@ void retire_directory_room(const void* session) {
 DirectSession::DirectSession()
     : transport_(dkr::relay::wrap(this, make_udp_session_transport())),
       network_worker_(&DirectSession::network_loop, this) {
+    // Register room destruction before this session completes construction.
+    // This also covers startup paths that never enter the online UI.
+    (void)dkr::faces::room_instance();
+    (void)dkr::voice::room_instance();
     auto party = dkr::runtime::spectators::party_link(this);
     std::scoped_lock lock(party->mutex);
     party->outbound_signal = receive_signal_;
@@ -1050,6 +1059,9 @@ void DirectSession::disconnect_locally(std::string_view reason, bool announce) {
         state_ = ConnectionState::Offline;
         is_host_ = false;
         // A retired transport will not pump the directory owner again.
+        dkr::faces::room.reset(match_id_);
+        dkr::platform_badge::room.reset(match_id_);
+        dkr::voice::room.reset(match_id_);
         retire_directory_room(this);
         lobby_locked_ = false;
         launch_requested_ = false;
@@ -1446,7 +1458,7 @@ bool DirectSession::approve_join_locked(std::uint64_t request_id, std::string& e
                     break;
                 }
             if (!port) {
-                error = "All four racing places are occupied. Join as a spectator instead.";
+                error = "All racing places are occupied. Ask the host about spectator slots.";
                 return false;
             }
         }
@@ -1454,6 +1466,14 @@ bool DirectSession::approve_join_locked(std::uint64_t request_id, std::string& e
             return false;
         party->peers.push_back({pending->sender_id, pending->address, pending->key, pending->next_sequence,
                                 std::chrono::steady_clock::now()});
+        // Retain only the directory identity after a real authenticated admission.
+        // Never copy capabilities or accept an identity from a displayed name.
+        if (const auto owner = dkr::online::native::owner(this); owner->guarded) {
+            const auto* auth = dkr::online::native::binding(*owner, pending->sender_id);
+            if (auth && auth->epoch == owner->epoch && auth->privacy == owner->privacy &&
+                auth->watching == kind->second && !owner->blocked.contains(auth->account))
+                party->returns.admitted(pending->sender_id, {auth->account, auth->epoch, auth->privacy});
+        }
         party->ready[pending->sender_id] = false;
         if (!pending->mod_route_retained)
             transport_->retain_peer_route(pending->address);
@@ -6053,8 +6073,21 @@ void DirectSession::service_chat_locked(dkr::runtime::spectators::PartyLink& par
         for (const auto& member : dkr::relay::view(this).lobby)
             roster.relay.push_back({member.endpoint, member.name});
     }
+#include "netplay/session_chat/network_voice.inl"
     auto messages = chat::channel(this);
     messages->configure(chat::build_context(roster));
+    std::array<chat::Id, chat::MaximumMembers> unavailable{};
+    std::size_t excluded = 0;
+    if (party.enabled) {
+        for (const auto& peer : party.party.snapshot().members)
+            if ((!peer.connected || blocked_senders_.contains(peer.id)) && excluded < unavailable.size())
+                unavailable[excluded++] = peer.id;
+    } else {
+        for (const auto& peer : peers_)
+            if (peer.active && blocked_senders_.contains(peer.sender_id) && excluded < unavailable.size())
+                unavailable[excluded++] = peer.sender_id;
+    }
+    messages->typing_scope(state_ == ConnectionState::Running, std::span(unavailable).first(excluded));
     // Backpressure in the existing control channel takes precedence over chat.
     if (transport_->buffered_bytes(TransportTrafficClass::Control) >= 16 * 1024)
         return;
@@ -6111,8 +6144,19 @@ void DirectSession::pump_locked() {
         // The authority worker must keep the simulation roster stable until all
         // survivors have verified the same boundary. Remove the route and key
         // immediately so the retired principal cannot submit further samples.
-        const bool reserve = live && party->coordinator && party->host_routes_only && party->running &&
-                             party->local_watching() && !party->party.snapshot().handover;
+        const bool hosted = live && party->running && !party->coordinator && !party->host_routes_only &&
+                            party->authority == party->local && !party->local_watching() && party->launch->adventure &&
+                            !party->launch->development && !party->launch->game_select_owner &&
+                            !party->party.snapshot().handover && member->port &&
+                            *member->port < party->launch->player_count && *member->port < party->departed.size();
+        const bool reserve = hosted || (live && party->coordinator && party->host_routes_only && party->running &&
+                                        party->local_watching() && !party->party.snapshot().handover);
+        if (hosted) {
+            party->departed[*member->port] = id;
+            party->returns.retire(*member->port, party->party.snapshot().controls[*member->port], party->room_id,
+                                  party->launch_serial);
+        }
+        party->returns.forget(id);
         std::string reason;
         if (!reserve && !party->party.remove(id, reason)) {
             party->stopping = party->stop_requested = true;
@@ -6413,6 +6457,20 @@ void DirectSession::pump_locked() {
                 const bool admitted = is_host_ ? (party->enabled ? party->peer(packet_sender) != nullptr
                                                                  : peer_by_sender(packet_sender) != nullptr)
                                                : (packet_sender == host_sender_id_ && source == host_address_);
+                if (admitted && party->enabled && !party->running && !party->stopping && message.body.size() >= 6 &&
+                    message.body[5] == dkr::platform_badge::Kind) {
+                    dkr::platform_badge::room.receive(packet_sender, message.body);
+                    continue;
+                }
+                if (admitted && party->enabled && message.body.size() >= 6 && message.body[5] == dkr::faces::Kind) {
+                    dkr::faces::room.receive(packet_sender, message.body, dkr::faces::Clock::now());
+                    continue;
+                }
+                if (admitted && party->enabled && !party->stopping && message.body.size() >= 6 &&
+                    message.body[5] == dkr::voice::Kind) {
+                    dkr::voice::room.receive(packet_sender, message.body, dkr::voice::Clock::now());
+                    continue;
+                }
                 if (admitted && message.body.size() >= 6 && message.body[5] == 4)
                     dkr::chat::channel(this)->receive(packet_sender, message.body);
                 else if ((admitted || (party->enabled && party->peer(packet_sender) &&
@@ -6463,10 +6521,7 @@ void DirectSession::pump_locked() {
                     if (observer) {
                         // Watchers can acknowledge playback or request a seat, never
                         // supply racing input, membership, scene votes or host state.
-                        if (message.body.size() < 21 || message.body.size() > 128)
-                            break;
-                        const auto kind = message.body[4];
-                        if (kind != 1 && kind != 4 && kind != 13 && kind != 15 && kind != 16 && kind != 17)
+                        if (!watch::observer_runtime_message(message.body))
                             break;
                     }
                     party->admit_incoming(packet_sender, message.body);
@@ -6641,6 +6696,7 @@ void DirectSession::pump_locked() {
                                 }
                             const bool valid = launch.match_id == match_id_ &&
                                                launch.synchronization == SynchronizationMode::ExperimentalRollback &&
+                                               launch.adventure == room_view_.rules.adventure &&
                                                launch_hash_accepted(launch.compatibility_hash, room_view_.manifest) &&
                                                room_view_.generation == roster.generation &&
                                                launch.player_count == count && launch.occupied_mask == mask &&
@@ -6854,6 +6910,28 @@ void DirectSession::pump_locked() {
                 // Send Stop first. An earlier save refresh would correctly be
                 // rejected by peers still holding the committed launch.
                 if (party->returned && !party->stop_requested) {
+                    // A requested return which missed the final checkpoint is safe
+                    // in the waiting room. Never inherit Ready from either connection.
+                    for (unsigned p = 0; p < party->departed.size(); ++p) {
+                        auto& retired = party->departed[p];
+                        const auto claim =
+                            party->returns.pending(party->party, p, party->room_id, party->launch_serial);
+                        if (!claim || !retired || retired != claim->previous || !party->peer(claim->incoming))
+                            continue;
+                        auto resumed = watch::returned_roster(party->party, p, claim->incoming, {91, 0});
+                        std::string reason;
+                        if (resumed && party->party.replace_verified(std::move(*resumed), reason))
+                            retired = 0;
+                    }
+                    party->returns.end_round();
+                    for (auto& retired : party->departed) {
+                        std::string reason;
+                        if (retired && party->party.find(retired) && !party->party.remove(retired, reason)) {
+                            fail_locked("Could not release a disconnected Adventure seat.");
+                            return;
+                        }
+                        retired = 0;
+                    }
                     if (party->seed.size() == 512) {
                         session_save_ = party->seed;
                         manifest_.session_save_hash =
@@ -6955,7 +7033,11 @@ void DirectSession::pump_locked() {
                             LaunchDescriptor launch;
                             launch.match_id = match_id_;
                             launch.lobby_generation = ++party->launch_serial;
-                            bool spans = false;
+                            // A spectator-enabled room can gain its first Web or
+                            // desktop participant after Go. Choose the established
+                            // cross-play form before the immutable race is sealed.
+                            // All joining peers still pass ordinary manifest admission.
+                            bool spans = party->allow_spectators && !party->coordinator;
                             for (const auto& m : party->party.snapshot().members)
                                 spans = spans || other_architecture_senders_.contains(m.id);
                             launch.compatibility_hash = launch_compatibility_hash(manifest_, spans);
@@ -6967,6 +7049,13 @@ void DirectSession::pump_locked() {
                             launch.host_control = room_view_.rules.host_control;
                             launch.development = room_view_.rules.development;
                             launch.full_detail = room_view_.rules.full_detail;
+                            launch.adventure = room_view_.rules.adventure;
+                            if (party->coordinator && launch.adventure && party->official_menu_racer) {
+                                const auto* first = party->party.find(party->official_menu_racer);
+                                // A departure between ready and launch must reopen the gate.
+                                launch.game_select_owner =
+                                    first && first->port ? std::uint8_t(*first->port + 1U) : 0xffU;
+                            }
                             if (valid_launch_descriptor(launch) &&
                                 !protocol::encode_start({0, launch, launch_descriptor_hash(launch)}).empty()) {
                                 const auto retired = gate->retired;
@@ -7216,11 +7305,40 @@ void DirectSession::pump_locked() {
             // The active race shares one aggregate background allowance across
             // all observers. Independent peer budgets alone can saturate Wi-Fi.
             const std::size_t burst = party->running ? 16 * 1024 : 256 * 1024;
-            const std::size_t per_ms = party->running ? 256 : 4096;
-            dkr::online_stability::refill_background_budget(now, party->budget_at, party->bulk_tokens, burst, per_ms);
             for (unsigned lane : {0U, 2U, 1U, 3U, 4U}) {
+                // Refill once, after serving all live lanes. Only a playing
+                // host sending a checkpoint to an admitted spectator may
+                // borrow idle capacity. Replica traffic keeps its old rate.
+                if (lane == 3) {
+                    const auto& q = party->outgoing;
+                    const bool quiet = q[0].empty() && q[1].empty() && q[2].empty() && q[3].empty();
+                    const bool candidate = party->running && is_host_ && !party->coordinator && !party->stopping &&
+                                           !party->host_routes_only && quiet && !q[4].empty() &&
+                                           q[4].front().kind == watch::LinkKind::Runtime;
+                    const auto* member = candidate ? party->party.find(q[4].front().target) : nullptr;
+                    const bool viewer = member && member->connected && member->role == watch::Role::Spectator;
+                    using Traffic = TransportTrafficClass;
+                    const bool urgent = viewer && (transport_->buffered_bytes(Traffic::Control) ||
+                                                   transport_->buffered_bytes(Traffic::Authoritative) ||
+                                                   transport_->buffered_bytes(Traffic::Realtime) ||
+                                                   transport_->buffered_bytes(Traffic::Replica));
+                    const auto pending_bytes = viewer ? transport_->buffered_bytes(Traffic::Checkpoint) : 0U;
+                    const bool parallel =
+                        viewer && !host_backpressure_active_ && !urgent && pending_bytes < 32 * 1024 &&
+                        dkr::online_stability::parallel_viewer_checkpoints(q[4], [&](const auto& item) {
+                            if (!item.target || item.kind != watch::LinkKind::Runtime ||
+                                item.traffic != Traffic::Checkpoint)
+                                return false;
+                            const auto* peer = party->party.find(item.target);
+                            return peer && peer->connected && peer->role == watch::Role::Spectator;
+                        });
+                    const auto rate = dkr::online_stability::viewer_checkpoint_rate(
+                        party->running, viewer, host_backpressure_active_, urgent, pending_bytes, parallel);
+                    dkr::online_stability::refill_background_budget(now, party->budget_at, party->bulk_tokens, burst,
+                                                                    rate);
+                }
                 auto& pending = party->outgoing[lane];
-                unsigned allowance = lane == 4 ? 8 : 16;
+                unsigned allowance = lane == 4 ? dkr::online_stability::checkpoint_batch : 16;
                 for (unsigned n = 0; n < allowance && !pending.empty(); ++n) {
                     auto item = std::move(pending.front());
                     pending.pop_front();
@@ -10352,6 +10470,8 @@ void DirectSession::fail_locked(std::string message) {
     // itself caused this failure, enqueue_outbound must not recurse back into
     // a second failure transition.
     state_ = ConnectionState::Failed;
+    dkr::faces::room.reset(match_id_);
+    dkr::voice::room.reset(match_id_);
     retire_directory_room(this);
     status_ = message;
     {
@@ -10420,6 +10540,7 @@ LaunchDescriptor DirectSession::make_launch_descriptor() const {
     descriptor.host_control = room.rules.host_control;
     descriptor.development = room.rules.development;
     descriptor.full_detail = room.rules.full_detail;
+    descriptor.adventure = room.rules.adventure;
     for (std::size_t slot = 0; slot < room.players.size(); ++slot) {
         if (!room.players[slot].occupied)
             continue;
@@ -10439,6 +10560,7 @@ bool DirectSession::validate_start_descriptor(const protocol::StartPayload& payl
     if (!valid_launch_descriptor(descriptor) || payload.descriptor_hash != launch_descriptor_hash(descriptor) ||
         descriptor.match_id != match_id_ || !launch_hash_accepted(descriptor.compatibility_hash, manifest_) ||
         descriptor.synchronization != room_view_.rules.synchronization ||
+        descriptor.adventure != room_view_.rules.adventure ||
         descriptor.rollback_window != (synchronization_has_prediction_window(room_view_.rules.synchronization)
                                            ? room_view_.rules.rollback_window
                                            : 0U) ||

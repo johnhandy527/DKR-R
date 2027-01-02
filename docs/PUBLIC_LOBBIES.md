@@ -13,8 +13,24 @@ layout. No website frontend or new standalone account is required.
    racers are present and all racers are ready, the countdown starts.
    Stay connected through route selection and game preparation.
 
-Official games use a completed save. For custom mods, invitations with a
-join code or a continuing Adventure, choose **Host / Quick Join** instead.
+Select **Join** in any of the three official rooms. After character
+selection, the group chooses **Adventure** or **Tracks** on the in-game
+Game Select screen. To start a four-racer session with older clients,
+check **Compatibility Mode** before joining an empty room. Compatibility Mode uses Tracks.
+Official Adventure uses a fresh copy of the fully unlocked official save.
+It never loads a personal campaign or writes to it.
+
+Public Lobby 1 always uses stock
+content. Lobbies 2 and 3 allow approved packs when available. To choose
+your own mods, share a join code or continue an Adventure, open
+**Host / Quick Join**.
+
+In expanded mode you can watch a race in progress if a spectator place
+is open. To exchange places, the driver offers their seat to the viewer
+and the viewer requests that driver's seat within 20 seconds. Keep playing
+until the handover completes. The outgoing driver stays to watch. If a
+driver disconnected, their seat must first clear the reconnect window.
+A pending request alone never displaces a connected driver.
 Signed-in Friends lists sync across devices. You can use the same account
 in the desktop and Web Launchers.
 
@@ -33,15 +49,17 @@ session-only installation, sign out and sign in once to save this device.
 
 ## Disconnected after the countdown
 
-On desktop v1.0.20, the **Multiplayer music** option can change the starting
-game state even in a two-player race. The official host compares every
-player's state before releasing the first frame. If they disagree, the room
-closes and players may see “The host disconnected.”
+Check the room mode and US ROM revision. Desktop v1.0.22 and Web support
+expanded rooms with eight racers and eight spectators. Compatibility Mode lets up
+to four racers play with v1.0.20 and v1.0.21 clients. Each lobby number runs one race at a
+time. An older client waits during an expanded countdown or race. When a
+waiting group fits the four-player limit, the launcher can follow it automatically. You
+can also select Compatibility Mode in an empty room. On desktop the bundled launcher
+opens the selected lobby. Reopen v1.0.22 to return to expanded mode. Linux
+and Steam Deck AppImages include both modes.
 
-Before rejoining, have each desktop v1.0.20 player using Modern turn off
-**Sound → Multiplayer music**. Players using Accurate already match the Web
-Launcher. Reload browser tabs opened before the 1.0.20 update. Everyone
-still needs the same supported US ROM revision.
+A GameCube adapter can stay connected. During online startup the game now
+keeps local Controller Pak and rumble hardware out of the shared state.
 
 ## Public and private rooms
 
@@ -94,3 +112,19 @@ Approved preparation can outlast a directory reservation without restarting a
 long mod transfer. Real authorization changes, including locking, privacy or
 starting, can revoke unused/obsolete admission. Benign account refresh and
 roster notifications do not revoke approved work by themselves.
+
+### Room packs and race voice
+
+Public Lobby 1 stays stock. Public Lobbies 2 and 3 can list a curated
+vehicle pack in expanded mode. Choose a room, review its exact requirements
+and approve Sync with Host to download missing karts. If a pack changes
+while you are joining, refresh the list and check the new selection.
+For a race without mods, choose Public Lobby 1.
+
+Driver voice is opt-in for expanded races. See the
+[voice and vehicle options](ONLINE_MULTIPLAYER.md#race-voice).
+
+The bundled four-player runtime is based on v1.0.21 with the Library vehicle
+resolver from the release/v1.0.22-classic branch. For a release build,
+replace only the runtime in each platform's original `Classic` tree, record
+the binary and tree digests and verify both checks before signing.

@@ -10,7 +10,11 @@
 #include "online_stability/battle_view.hpp"
 #include "vehicle_binding.hpp"
 #include "rt64_renderer.hpp"
+#include "startup_flow.hpp"
+#include "texture_warm_cache.hpp"
+#include "raster_shader_warmup.hpp"
 #include "software_renderer.hpp"
+#include "vulkan_snapshot.hpp"
 #include "software_vulkan_windows.hpp"
 #include "time_trial/session.hpp"
 #include "time_trial/theatre_frames.hpp"
@@ -19,12 +23,14 @@
 #include "netplay/online_input_broker.hpp"
 #include "render_power_policy.hpp"
 #include "renderer_benchmark_trace.hpp"
+#include "decode_task_trace.hpp"
 #include "performance_trace.hpp"
 #include "water_performance.hpp"
 #if defined(DKR_ENHANCED_WATER)
 #include "enhanced_water_settings.hpp"
 #endif
 #include "graphics_health.hpp"
+#include "renderer_upload_policy.hpp"
 #if defined(__ANDROID__)
 #include "android_surface_state.hpp"
 #include "android_frame_budget.hpp"
@@ -44,6 +50,7 @@
 #include "runtime_enhancements.hpp"
 #include "widescreen_policy.hpp"
 #include "track_select_draw_policy.hpp"
+#include "track_lab/race_sprite.hpp"
 #include "interpolation_state_policy.hpp"
 #include "runtime_hud_layout.hpp"
 #include "hud_reference_layout.hpp"
@@ -56,6 +63,7 @@
 #include "vi_presentation_policy.hpp"
 #include "performance_switches.hpp"
 #include "runtime_platform.hpp"
+#include "display_delivery.hpp"
 #include "runtime_ui.hpp"
 #if defined(_WIN32) || defined(__linux__)
 #include "plume_vulkan.h"
@@ -82,6 +90,9 @@
 #include "runtime_mipmap_loading.hpp"
 #include "hle/rt64_state.h"
 #include "render/rt64_shader_library.h"
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+#include "display_settings/stereo_rt64.hpp"
+#endif
 #include "librecomp/game.hpp"
 #include "ultramodern/ultramodern.hpp"
 
@@ -611,7 +622,17 @@ dkr::runtime::RT64Renderer::RT64Renderer(std::uint8_t* rdram, ultramodern::rende
                                                    ? RT64::UserConfiguration::GraphicsAPI::Automatic
                                                    : ToRT64(static_cast<ultramodern::renderer::GraphicsApi>(api));
         application_->userConfig.developerMode = developer_mode;
-        if (!probe && (owned_mode_ || mode != Mode::Hardware)) {
+        bool private_raster = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+        const auto* raster_control = std::getenv("DKR_VULKAN_SNAPSHOT_RASTER");
+        const bool vulkan = api == GraphicsApi::Vulkan || api == GraphicsApi::Auto;
+        // Keep the normal Vulkan sync path unless explicitly testing overlapped snapshots.
+        private_raster = mode == Mode::Hardware && vulkan_snapshot::opt_in(raster_control) &&
+                         vulkan_snapshot::single_raster(vulkan, probe.has_value(), developer_mode,
+                                                        time_trial::exporting_video() || time_trial::watching(),
+                                                        netplay::session().active());
+#endif
+        if (!probe && (owned_mode_ || mode != Mode::Hardware || private_raster)) {
             // Snapshot decoders own disposable copies. The raster is never used
             // by the simulation. Explicit RT64 writeback commands still win.
             application_->emulatorConfig.framebuffer.renderToRAM = false;
@@ -651,13 +672,29 @@ dkr::runtime::RT64Renderer::RT64Renderer(std::uint8_t* rdram, ultramodern::rende
     const auto initialize = [&](const char* step) {
         apply_presentation_profile();
         const bool cpu_only = mode == Mode::CpuOnly;
-        const software_renderer::DeviceSelection device_selection(cpu_only);
+        namespace warmup = dkr::runtime::raster_shader_warmup;
+        const bool offline = software_renderer::supported && !probe && !owned_mode_ && !netplay::session().active() &&
+                             !time_trial::exporting_video();
+        const auto processors = software_renderer::available_cpu_threads();
+        const auto* control = std::getenv("DKR_RASTER_WARMUP");
+        const auto plan = warmup::graphics_plan(warmup::choose(offline, time_trial::active(), processors, control),
+                                                !probe && !time_trial::exporting_video() &&
+                                                    (owned_mode_ || netplay::session().active()),
+                                                mode == Mode::Hardware, processors, control);
+        const bool prepare_trial = plan == warmup::Plan::Trial && !std::getenv("DKR_CPU_TITLE_PREP");
+        const software_renderer::DeviceSelection device_selection(cpu_only, prepare_trial);
 #if defined(_WIN32)
-        const software_renderer::WindowsVulkanDriver windows_software_driver(cpu_only);
+        const software_renderer::WindowsVulkanDriver windows_software_driver(cpu_only, plan != warmup::Plan::None);
 #endif
         create_application();
         const auto setup_started_at = dkr::runtime::startup_performance::Clock::now();
-        setup_result = MapSetupResult(application_->setup(thread_id));
+        {
+            const warmup::Setup prepare(plan);
+            // Stage the display preference once per launch. Never recreate a swapchain mid-run.
+            dkr::delivery::effective.store(-1);
+            dkr::delivery::preference.store(dkr::delivery::selected.load());
+            setup_result = MapSetupResult(application_->setup(thread_id));
+        }
         if (setup_result == ultramodern::renderer::SetupResult::Success && !application_->device)
             setup_result = ultramodern::renderer::SetupResult::DynamicLibrariesNotFound;
         dkr::runtime::startup_performance::report(step, setup_started_at);
@@ -762,7 +799,7 @@ dkr::runtime::RT64Renderer::RT64Renderer(std::uint8_t* rdram, ultramodern::rende
     if (application_->textureCache && application_->device) {
         constexpr std::uint64_t MiB = 1024ULL * 1024;
         const auto dedicated = application_->device->getDescription().dedicatedVideoMemory;
-        const auto budget = std::clamp<std::uint64_t>(dedicated / 2, 512 * MiB, 3072 * MiB);
+        const auto budget = upload_policy::texture_pool(dedicated);
         application_->textureCache->setReplacementPoolMaxSize(budget);
         std::fprintf(stderr, "[texture-packs][budget] effective=%llu MiB; scene and mip-upload headroom reserved\n",
                      static_cast<unsigned long long>(budget / MiB));
@@ -783,12 +820,16 @@ dkr::runtime::RT64Renderer::RT64Renderer(std::uint8_t* rdram, ultramodern::rende
         *application_->core.VI_H_START_REG = 0;
     }
 #endif
+    // Windows and Linux use SDL on the window thread for both launcher and game.
+    // RT64's boolean switch would replace exclusive mode with a borderless surface.
+#if !defined(_WIN32) && (!defined(__linux__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__))
     const bool fullscreen = config.wm_option == ultramodern::renderer::WindowMode::Fullscreen;
 #if defined(__APPLE__)
     dkr_set_window_fullscreen(SDL_GetWindowID(static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window())),
                               fullscreen);
 #else
     application_->setFullScreen(fullscreen);
+#endif
 #endif
     std::fprintf(stderr,
                  "[boot][rt64] initialized api=%u profile=%s refresh-mode=%u "
@@ -824,6 +865,7 @@ bool dkr::runtime::RT64Renderer::update_config(const ultramodern::renderer::Grap
     if (application_ == nullptr || old_config == new_config) {
         return false;
     }
+#if !defined(_WIN32) && (!defined(__linux__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__))
     if (old_config.wm_option != new_config.wm_option) {
         const bool fullscreen = new_config.wm_option == ultramodern::renderer::WindowMode::Fullscreen;
 #if defined(__APPLE__)
@@ -833,6 +875,7 @@ bool dkr::runtime::RT64Renderer::update_config(const ultramodern::renderer::Grap
         application_->setFullScreen(fullscreen);
 #endif
     }
+#endif
     bool resolution_or_aspect_changed = old_config.res_option != new_config.res_option ||
                                         old_config.ar_option != new_config.ar_option ||
                                         old_config.ds_option != new_config.ds_option;
@@ -917,14 +960,49 @@ void dkr::runtime::RT64Renderer::send_dl(const OSTask* task, std::uint8_t* rdram
         if (theatre_frames_)
             return;
     }
+    // Read the immutable submission before decode can relinquish it. A title
+    // cinematic submitted en route to Character Select is not the destination.
+    bool destination = false;
+    if (startup::awaiting_destination.load(std::memory_order_acquire)) {
+        const auto word = [rdram_snapshot](std::uint32_t address) {
+            std::uint32_t value;
+            std::memcpy(&value, rdram_snapshot + (address & 0x007FFFFCU), sizeof(value));
+            return value;
+        };
+        const auto& addresses = revision_addresses::current();
+        destination = startup::destination_frame(word(addresses.GameMode), word(addresses.CurrentMenuId));
+    }
     render_dl_locked(task, rdram_snapshot);
+    if (texture_warm::opening_cache.load(std::memory_order_relaxed) && !graphics_health::failed())
+        ++texture_warm::opening.submitted;
+    if (destination && !graphics_health::failed()) {
+        startup_performance::mark("skip-intro-destination-submitted");
+        startup::awaiting_destination.store(false, std::memory_order_release);
+    }
 }
 
 void dkr::runtime::RT64Renderer::render_dl_locked(const OSTask* task, std::uint8_t* rdram_snapshot,
                                                   const presentation::ReplayPresentation* replay) {
+    packed_hud_aspect_ = 0.F;
     renderer_benchmark::record("display_list_begin", application_->state->workloadId + 1,
                                application_->state->presentId, replay != nullptr);
-    ApplyDisplayRequest(*application_, true);
+    // Track Select draws its textured frames around a 4:3 preview. The forced
+    // wide export can sample the preview in the borders. Match the authored
+    // canvas for these archived tasks without changing the game preference.
+    // Individual draw markers disappear while switching previews. Use the
+    // archived menu state, never the live guest which may be many frames ahead.
+    bool framed_menu = false;
+    if (replay && time_trial::exporting_video() && rdram_snapshot) {
+        const auto word = [rdram_snapshot](std::uint32_t address) {
+            std::uint32_t value;
+            std::memcpy(&value, rdram_snapshot + (address & 0x007FFFFCU), sizeof(value));
+            return value;
+        };
+        const auto& addresses = revision_addresses::current();
+        constexpr std::uint32_t menu_mode = 1U, track_select = 15U;
+        framed_menu = word(addresses.GameMode) == menu_mode && word(addresses.CurrentMenuId) == track_select;
+    }
+    ApplyDisplayRequest(*application_, true, framed_menu);
     dkr::runtime::telemetry::record_graphics_task();
     RT64::MipWaitFeedbackScope mipFeedback([this] { present_mipmap_loading(*application_); });
 
@@ -933,10 +1011,11 @@ void dkr::runtime::RT64Renderer::render_dl_locked(const OSTask* task, std::uint8
     // allocations while the host graphics queue is still pending. Parse this
     // task from the submission-time snapshot, then restore live RDRAM for VI.
     dkr::runtime::presentation::TaskIdentityScope identity_scope(rdram_snapshot, task->t.data_ptr, replay);
+    renderer_benchmark::DecodeTrace task_trace(*application_->state, !replay && !owned_mode_);
     performance_trace::Scope decode_cost(performance_trace::Region::DisplayListDecode);
     const bool detail_requested = enhancements::maximum_detail_enabled() && !detail::ordinary_events().empty();
     std::uint8_t* decode_bytes = rdram_snapshot;
-    const bool camera_requested = bool(camera::activation());
+    bool camera_requested = bool(camera::activation());
     const auto car_resources = mods::vehicles::render_resources();
     const bool cars_requested = car_resources && !car_resources->library.packages.empty();
     { // render repair: pristine submission, reusable private decode arena
@@ -955,10 +1034,11 @@ void dkr::runtime::RT64Renderer::render_dl_locked(const OSTask* task, std::uint8
         }
         decode_bytes = camera_decoder_.data();
     }
+    track_lab::SpriteWorkspace sign_scope(camera_decoder_);
     RendererSnapshotScope snapshot_scope(application_->core.RDRAM, application_->state->RDRAM, decode_bytes);
-    const bool software_single_raster =
-        render_mode_ != Mode::Hardware && !application_->emulatorConfig.framebuffer.renderToRAM;
-    if (software_single_raster) {
+    const bool single_raster =
+        !application_->emulatorConfig.framebuffer.renderToRAM && (!owned_mode_ || render_mode_ != Mode::Hardware);
+    if (single_raster) {
         // The display list still consumes CPU-authored pixels from the
         // submission, even when no native raster is written back into it.
         application_->state->rdramCheckPending = true;
@@ -999,19 +1079,24 @@ void dkr::runtime::RT64Renderer::render_dl_locked(const OSTask* task, std::uint8
         camera_frame.aspect = float(application_->userConfig.aspectTarget);
     const auto camera_online = netplay::online_input_broker().view();
     camera_frame.online = camera_online.enabled;
-    f3ddkr_.set_software_triangle_batching(software_triangle_batching_enabled() && software_single_raster &&
-                                           !owned_mode_ && !camera_frame.online &&
+    // The single-raster decoder coalesces unchanged culling state only
+    // inside one authored triangle command. Never batch live peer views.
+    f3ddkr_.set_software_triangle_batching(software_triangle_batching_enabled() && single_raster &&
+                                           render_mode_ != Mode::Hardware && !owned_mode_ && !camera_frame.online &&
                                            !application_->userConfig.developerMode);
-    if (camera_requested)
+    bool try_stereo = false;
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+    const auto stereo = display::published.load()->stereo;
+    try_stereo = stereo.mode != display::StereoMode::Off && render_mode_ == Mode::Hardware &&
+                 enhancements::modern_presentation_enabled() && !owned_mode_ && !camera_online.enabled &&
+                 !netplay::session().active() && !replay && !time_trial::watching() && !time_trial::exporting_video() &&
+                 !ghost_names && !application_->userConfig.developerMode;
+    if (!try_stereo)
+        stereo_pair_.reset();
+#endif
+    if (camera_requested || try_stereo)
         camera_pass_->prepare({rdram_snapshot, 0x800000}, camera_decoder_, camera_frame, {}, camera_online.local_slot,
-                              unsigned(platform::online_input_profile()));
-    // A submission snapshot is only 8 MiB. The existing private camera/car
-    // workspace supplies the disjoint 16-MiB decode arena; never write beyond
-    // the snapshot, live RDRAM, or the canonical guest's 8-MiB ownership.
-    static thread_local LocalModelRT64Pass ordinary_models;
-    ordinary_models.prepare(detail_requested ? detail::ordinary_events() : std::span<const dkr_owned_draw_event>{},
-                            detail_requested ? std::span<std::uint8_t>{camera_decoder_} : std::span<std::uint8_t>{},
-                            presentation::task_scene_generation());
+                              unsigned(platform::online_input_profile()), false, try_stereo);
     // DKR authors a new visual state at 30 Hz. Deriving that source cadence
     // from delayed VI history creates a positive feedback loop under load:
     // one late workload is misread as 20/15 Hz, RT64 schedules three or four
@@ -1022,12 +1107,50 @@ void dkr::runtime::RT64Renderer::render_dl_locked(const OSTask* task, std::uint8
     if (ExperimentalInterpolationEnabled()) {
         application_->state->setRefreshRate(30);
     }
-#if defined(__ANDROID__)
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+    if (try_stereo && camera_pass_->stereo_ready()) {
+        if (!stereo_pair_)
+            stereo_pair_ = std::make_unique<StereoPair>();
+        const auto retained = std::span<const std::uint8_t>(rdram_snapshot, 0x800000);
+        auto draw_eye = [&](std::span<std::uint8_t> scratch, bool right) {
+            track_lab::SpriteWorkspace eye_signs(scratch);
+            RendererSnapshotScope eye_snapshot(application_->core.RDRAM, application_->state->RDRAM, scratch.data());
+            render_provenance::Scope eye_provenance(retained, scratch, task->t.data_ptr);
+            camera_pass_->select_eye(scratch, stereo, right);
+            static thread_local LocalModelRT64Pass models[2];
+            auto* local = detail_requested ? &models[right ? 1 : 0] : nullptr;
+            if (local)
+                local->prepare(detail::ordinary_events(), scratch, camera_frame.scene);
+            f3ddkr_.process(*application_, *task, nullptr, nullptr, local, camera_pass_.get());
+            return camera_pass_->eye_complete();
+        };
+        if (stereo_pair_->render(*application_, stereo, retained, draw_eye)) {
+            if (stereo.mode == display::StereoMode::SideBySide)
+                packed_hud_aspect_ = camera_frame.aspect;
+            renderer_benchmark::record("display_list_done", application_->state->workloadId,
+                                       application_->state->presentId, false);
+            return;
+        }
+        // Re-decode the ordinary centre view from its untouched workspace.
+        // A failed or unmatched pair never becomes a one-eyed presentation.
+        camera_requested = camera_requested && camera_pass_->stereo_ready() && !camera_pass_->original_eye();
+        if (camera_requested)
+            camera_pass_->select_eye(camera_decoder_, {display::StereoMode::Off, 0, 384}, false);
+    }
+#endif
+    // Each successful eye already prepared its private model pass. Only
+    // mono or a failed pair can consume this separate centre preparation.
+    // A submission snapshot is only 8 MiB. The existing private camera/car
+    // workspace supplies the disjoint 16-MiB decode arena; never write beyond
+    // the snapshot, live RDRAM, or the canonical guest's 8-MiB ownership.
+    static thread_local LocalModelRT64Pass ordinary_models;
+    ordinary_models.prepare(detail_requested ? detail::ordinary_events() : std::span<const dkr_owned_draw_event>{},
+                            detail_requested ? std::span<std::uint8_t>{camera_decoder_} : std::span<std::uint8_t>{},
+                            presentation::task_scene_generation());
     if (dkr::runtime::graphics_health::failed())
         return;
     try {
         dkr::runtime::graphics_health::TaskBoundary boundary;
-#endif
         if (track_performance::enabled()) {
             const auto start = track_performance::Clock::now();
 #if defined(__ANDROID__)
@@ -1039,8 +1162,8 @@ void dkr::runtime::RT64Renderer::render_dl_locked(const OSTask* task, std::uint8
             }
             android_frame_budget::report();
 #else
-        f3ddkr_.process(*application_, *task, nullptr, ghost_names, detail_requested ? &ordinary_models : nullptr,
-                        camera_requested ? camera_pass_.get() : nullptr);
+            f3ddkr_.process(*application_, *task, nullptr, ghost_names, detail_requested ? &ordinary_models : nullptr,
+                            camera_requested ? camera_pass_.get() : nullptr);
 #endif
             record_track_performance(rdram_snapshot, start);
         } else {
@@ -1048,7 +1171,6 @@ void dkr::runtime::RT64Renderer::render_dl_locked(const OSTask* task, std::uint8
             f3ddkr_.process(*application_, *task, nullptr, ghost_names, detail_requested ? &ordinary_models : nullptr,
                             camera_requested ? camera_pass_.get() : nullptr);
         }
-#if defined(__ANDROID__)
     } catch (const dkr::runtime::graphics_health::TaskAborted&) {
         // fullSync may have scheduled CPU uploads before descriptor creation.
         // Drain them while the task snapshot and its draw buffers still live.
@@ -1058,13 +1180,14 @@ void dkr::runtime::RT64Renderer::render_dl_locked(const OSTask* task, std::uint8
         application_->state->framebufferRenderer->waitForUploaders();
         // Return normally so the runtime still completes this task's DP edge.
         // The SDL thread reports the retained failure and requests shutdown.
-        std::fprintf(stderr, "[android][graphics] stopped failed display-list task\n");
+        std::fprintf(stderr, "[graphics] stopped failed display-list task\n");
+        return;
     }
-#endif
-    if (software_single_raster) {
-        // Keep DP completion tied to the actual draw. Advancing the guest
-        // after decode alone made it skip buffer swaps under load.
-        application_->workloadQueue->waitForWorkloadId(application_->state->workloadId);
+    if (single_raster) {
+        const auto required =
+            vulkan_snapshot::required_workload(application_->state->workloadId, render_mode_ == Mode::Hardware);
+        if (required)
+            application_->workloadQueue->waitForWorkloadId(required);
     }
     renderer_benchmark::record("display_list_done", application_->state->workloadId, application_->state->presentId,
                                replay != nullptr);
@@ -1217,10 +1340,8 @@ bool dkr::runtime::RT64Renderer::present_theatre_frame(std::chrono::steady_clock
 }
 
 void dkr::runtime::RT64Renderer::update_screen() {
-#if defined(__ANDROID__) || defined(_WIN32)
     if (dkr::runtime::graphics_health::failed())
         return;
-#endif
     std::scoped_lock presentation_lock(presentation_mutex_);
     if (application_ == nullptr) {
         return;
@@ -1231,7 +1352,9 @@ void dkr::runtime::RT64Renderer::update_screen() {
         return;
     }
 #endif
-    ApplyDisplayRequest(*application_, true);
+    // Export applies the canvas once when decoding the archived task above.
+    if (!time_trial::exporting_video() || !theatre_frames_ || !theatre_frames_->last())
+        ApplyDisplayRequest(*application_, true);
     const bool keep_awake = render_mode_ == Mode::Hardware && render_power::gpu_keep_awake.load();
     if (application_->userConfig.idleWorkActive != keep_awake) {
         application_->userConfig.idleWorkActive = keep_awake;
@@ -1292,16 +1415,14 @@ void dkr::runtime::RT64Renderer::update_screen() {
                      metrics.presented_fps, metrics.simulation_hz, metrics.graphics_hz, metrics.vi_hz,
                      g_effective_refresh_target, get_resolution_scale());
     }
+    // Publish the selected layers before the first guest task can request an
+    // image. Subsequent edits still use the same presentation boundary.
+    texture_packs::apply_pending(*application_, enhancements::modern_presentation_enabled());
     if (present_count_ == 1 && !owned_mode_) {
         dkr::runtime::startup_performance::mark("first-vi-received");
         std::fprintf(stderr, "[boot] VI initialized; starting recompiled DKR entrypoint\n");
         recomp::start_game(kGameId);
     }
-    // Replacement changes are consumed on RT64's presentation thread. This
-    // keeps pack hot-swaps transactional with texture streaming and prevents
-    // the settings UI from mutating renderer-owned caches concurrently.
-    dkr::runtime::texture_packs::apply_pending(*application_,
-                                               dkr::runtime::enhancements::modern_presentation_enabled());
     if (theatre_frames_ && theatre_frames_->last() && time_trial::watching()) {
         present_theatre_frame(std::chrono::steady_clock::now());
         return;
@@ -1316,7 +1437,7 @@ void dkr::runtime::RT64Renderer::update_screen() {
     // Preserve DKR's proven VI/DP scheduling path exactly; constructing the
     // next overlay frame after the game present keeps UI work out of the
     // original graphics-completion critical section.
-    dkr::runtime::ui::draw(*application_);
+    dkr::runtime::ui::draw(*application_, packed_hud_aspect_);
     if (!time_trial::theatre_holding_frame())
         last_wait_presentation_ = std::chrono::steady_clock::now();
     observed_wait_generation_ = dkr::runtime::netplay::online_wait_generation();
@@ -1432,6 +1553,9 @@ void dkr::runtime::RT64Renderer::shutdown() {
     }
     std::scoped_lock presentation_lock(presentation_mutex_);
     if (application_ != nullptr) {
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+        stereo_pair_.reset();
+#endif
         dkr::runtime::ui::detach(*application_);
         application_->end();
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
@@ -1565,6 +1689,19 @@ void dkr::runtime::RT64Renderer::present_owned(std::shared_ptr<const netplay::ex
                                               local_aspect, d.framebuffer, hud_mode);
         const auto view_decision = dkr::online_stability::view_eligibility(
             online_view_session_.owner, online_view_session_.players, lease->draw_events());
+        static const bool trace_view = std::getenv("DKR_VIEW_TIMING") != nullptr;
+        if (trace_view && online_view_session_.valid()) {
+            static thread_local unsigned count = 0;
+            if (count++ % 300 == 0)
+                std::fprintf(stderr,
+                             "[adventure-view] players=%u owner=%u output=%dx%d personal=%u focus=%u layout=%u "
+                             "aspect=%.3f scale=%.2f aa_mode=%u eligibility=%u\n",
+                             online_view_session_.players, online_view_session_.owner, width, height,
+                             unsigned(owned_decode_scratch_->online.personal()),
+                             unsigned(owned_decode_scratch_->online.focused()), unsigned(view_decision.layout),
+                             double(local_aspect), double(get_resolution_scale()),
+                             unsigned(application_->userConfig.antialiasing), unsigned(view_decision.reason));
+        }
         dkr::online_presentation::view(owned_decode_scratch_->online.focused(), unsigned(view_decision.reason),
                                        unsigned(std::max(0, width)), unsigned(std::max(0, height)), cover);
         // Salt BEFORE constructing any matrix/shadow identities. Layout changes
@@ -1745,6 +1882,15 @@ void dkr::runtime::RT64Renderer::present_owned(std::shared_ptr<const netplay::ex
                             hud::reference::anchor(p[2], hud::Widget(p[3]), scenario, p[0] == 1, p[6] != 0,
                                                    std::bit_cast<float>(p[7])),
                             float(std::int32_t(p[8])), p[9] != 0);
+                        // Personal pictures already use the single-player HUD
+                        // markers. Their banner retains the original column's
+                        // slide, even when the camera is remapped to port 0.
+                        if (hud::Widget(p[3]) == hud::Widget::WrongWay && owned_decode_scratch_->online.personal() &&
+                            online_view_session_.valid()) {
+                            marker.hud_transform.x +=
+                                online_view::wrong_way_offset(std::min(online_view_session_.players, 4U) - 1,
+                                                              online_view_session_.ports[online_view_session_.owner]);
+                        }
                     }
                 }
                 break;
@@ -1826,30 +1972,29 @@ void dkr::runtime::RT64Renderer::present_owned(std::shared_ptr<const netplay::ex
             application_->state->rdramCheckPending = true;
         {
             netplay::experimental::performance::Scope timing(netplay::experimental::performance::Stage::Process);
-#if defined(__ANDROID__)
             try {
                 graphics_health::TaskBoundary boundary;
-#endif
+                // Never lease the submitted frame. The private decoder copy is
+                // retired only after RT64 has consumed this display list.
+                track_lab::SpriteWorkspace signs(workspace->bytes());
                 f3ddkr_.process(*application_, task, &owned_decode_scratch_->local_scenery,
                                 &owned_decode_scratch_->online
 #if defined(DKR_LOCAL_MODEL_DETAIL)
                                 ,
                                 &owned_decode_scratch_->local_models
 #else
-                            ,
-                            nullptr
+                                ,
+                                nullptr
 #endif
                                 ,
                                 camera_pass_.get());
-#if defined(__ANDROID__)
             } catch (const graphics_health::TaskAborted&) {
                 // DrainOnExit retains the immutable image, decode workspace and
                 // upload buffers until their actual consumers finish. No failed
                 // frame is marked queued/completed or recycled early.
-                std::fprintf(stderr, "[android][graphics] stopped failed owned display-list task\n");
+                std::fprintf(stderr, "[graphics] stopped failed owned display-list task\n");
                 return;
             }
-#endif
         }
         auto& c = application_->core;
         *c.VI_STATUS_REG = presentation::kRetailNtscViStatus;
@@ -1868,6 +2013,13 @@ void dkr::runtime::RT64Renderer::present_owned(std::shared_ptr<const netplay::ex
         *c.VI_Y_SCALE_REG = 0x400;
         application_->state->lastScreenVI = RT64::VI{};
     }
+    auto probe_path = dkr::online_stability::render_probe_due(lease->epoch(), d.frame);
+#if defined(_WIN32)
+    const bool final_probe = !probe_path.empty() && dkr::online_stability::PresentProbe::enabled() &&
+                             application_->chosenGraphicsAPI == RT64::UserConfiguration::GraphicsAPI::D3D12;
+    if (final_probe)
+        dkr::online_stability::PresentProbe::pending.store(dkr::online_stability::OverlayReadback::copy);
+#endif
     {
         netplay::experimental::performance::Scope timing(netplay::experimental::performance::Stage::Present);
         update_screen();
@@ -1891,9 +2043,15 @@ void dkr::runtime::RT64Renderer::present_owned(std::shared_ptr<const netplay::ex
     if (!mailbox.finish_decode(lease))
         throw std::runtime_error("Owned decoder lease could not retire its CPU readers.");
     queued = true;
-    if (dkr::online_stability::render_probe_due(lease->epoch(), d.frame)) {
+    if (!probe_path.empty()) {
         drain();
-        dkr::online_stability::render_probe(*application_, d.framebuffer, lease->bytes());
+#if defined(_WIN32)
+        if (final_probe) {
+            if (!dkr::online_stability::OverlayReadback::save(probe_path))
+                std::fprintf(stderr, "[online][render-probe] missing final presentation\n");
+        } else
+#endif
+            dkr::online_stability::render_probe(*application_, d.framebuffer, lease->bytes(), probe_path);
     }
     const auto now = std::chrono::steady_clock::now();
     last_wait_presentation_ = now;

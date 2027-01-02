@@ -1,6 +1,8 @@
 #include "enhancements_symbols.hpp"
 #include "display_settings/policy.hpp"
 #include "runtime_enhancements.hpp"
+#include "online_presentation/local_pass.hpp"
+#include "time_trial/replay_graphics.hpp"
 #include "runtime_netplay.hpp"
 #include "detail_contract.hpp"
 
@@ -46,6 +48,7 @@ std::atomic<int> g_anisotropy_level{16};
 std::atomic<int> g_texture_lod_bias_hundredths{0};
 std::atomic<bool> g_generated_mipmaps_requested{false};
 std::atomic<bool> g_multiplayer_race_music_enabled{true};
+std::atomic<bool> g_split_screen_full_detail_enabled{false};
 
 std::uint32_t block_music_change_address() {
     return dkr::runtime::revision_addresses::current().BlockMusicChange;
@@ -113,6 +116,13 @@ void WriteRdramFloat(std::uint8_t* rdram, std::uint32_t address, float value) {
     MEM_W(0, RdramAddress(address)) = std::bit_cast<std::uint32_t>(value);
 }
 
+bool SplitScreenFullDetail(std::uint8_t* rdram) {
+    return dkr::runtime::enhancements::split_screen_full_detail_active(
+        static_cast<std::int32_t>(MEM_W(0, RdramAddress(viewport_layout_address()))));
+}
+
+constexpr std::uint32_t kLevelHeaderSkyDomeOffset = 0x49; // LevelHeader.skyDome (s8, -1: none)
+
 int CurrentLevelRaceType(std::uint8_t* rdram) {
     const std::uint32_t header_address =
         static_cast<std::uint32_t>(MEM_W(0, RdramAddress(current_level_header_address())));
@@ -160,6 +170,7 @@ bool dkr::runtime::enhancements::maximum_detail_enabled() {
 
 void dkr::runtime::enhancements::set_maximum_detail_enabled(bool enabled) {
     g_maximum_detail_enabled.store(enabled, std::memory_order_release);
+    online_presentation::maximum_racer_detail.store(maximum_detail_enabled(), std::memory_order_relaxed);
 }
 
 dkr::runtime::enhancements::PresentationProfile dkr::runtime::enhancements::presentation_profile() {
@@ -168,6 +179,7 @@ dkr::runtime::enhancements::PresentationProfile dkr::runtime::enhancements::pres
 
 void dkr::runtime::enhancements::set_presentation_profile(PresentationProfile profile) {
     g_presentation_profile.store(normalise_presentation_profile(profile), std::memory_order_release);
+    online_presentation::maximum_racer_detail.store(maximum_detail_enabled(), std::memory_order_relaxed);
 }
 
 bool dkr::runtime::enhancements::modern_presentation_enabled() {
@@ -200,6 +212,20 @@ int dkr::runtime::enhancements::view_distance_multiplier() {
 
 void dkr::runtime::enhancements::set_view_distance_multiplier(int multiplier) {
     g_view_distance_multiplier.store(clamp_view_distance_multiplier(multiplier), std::memory_order_release);
+}
+
+bool dkr::runtime::enhancements::split_screen_full_detail_requested() {
+    return g_split_screen_full_detail_enabled.load(std::memory_order_acquire);
+}
+
+void dkr::runtime::enhancements::set_split_screen_full_detail_enabled(bool enabled) {
+    g_split_screen_full_detail_enabled.store(enabled, std::memory_order_release);
+}
+
+bool dkr::runtime::enhancements::split_screen_full_detail_active(int viewport_layout) {
+    auto& online = dkr::runtime::netplay::session();
+    return split_screen_full_detail_requested() && modern_presentation_enabled() && viewport_layout >= 1 &&
+           viewport_layout <= 3 && !online.active() && !online.runtime_view().active;
 }
 
 bool dkr::runtime::enhancements::keep_hub_scenery_requested() {
@@ -384,6 +410,8 @@ extern "C" void dkr_character_select_animation_fraction(std::uint8_t*, recomp_co
     }
 }
 
+namespace guest_graphics = dkr::runtime::time_trial::graphics;
+
 extern "C" void dkr_apply_maximum_racer_detail(std::uint8_t* rdram, recomp_context* context) {
     // Online geometry selection stays canonical, even when peers choose
     // different quality. Its immutable render copy applies the local policy.
@@ -391,7 +419,7 @@ extern "C" void dkr_apply_maximum_racer_detail(std::uint8_t* rdram, recomp_conte
     // ALL viewports. Only online peers require independent render-only LODs.
     if (dkr::runtime::netplay::session().runtime_view().active)
         return;
-    if (!dkr::runtime::enhancements::maximum_detail_enabled()) {
+    if (!guest_graphics::maximum_detail_enabled() && !SplitScreenFullDetail(rdram)) {
         return;
     }
 
@@ -433,8 +461,8 @@ extern "C" void dkr_apply_gameplay_fov(std::uint8_t*, recomp_context* context) {
     if (authored <= 0 || authored > 120) {
         return;
     }
-    const int effective = dkr::runtime::enhancements::effective_gameplay_fov(
-        dkr::runtime::enhancements::presentation_profile(), authored, dkr::runtime::enhancements::fov_offset());
+    const int effective = dkr::runtime::enhancements::effective_gameplay_fov(guest_graphics::presentation_profile(),
+                                                                             authored, guest_graphics::fov_offset());
     context->r12 = static_cast<gpr>(effective);
     if (effective != authored && g_last_logged_fov.exchange(effective, std::memory_order_relaxed) != effective) {
         std::fprintf(stderr, "[boot][modern] gameplay FOV authored=%d effective=%d\n", authored, effective);
@@ -449,12 +477,10 @@ extern "C" void dkr_extend_object_draw_distance(std::uint8_t* rdram, recomp_cont
         behaviour = static_cast<std::int16_t>(MEM_H(0x48, RdramAddress(object)));
     }
     const int multiplier = dkr::runtime::enhancements::object_view_distance_multiplier(
-        behaviour, dkr::runtime::enhancements::view_distance_multiplier(),
-        dkr::runtime::enhancements::animated_scenery_distance_multiplier(),
-        dkr::runtime::enhancements::billboard_effect_distance_multiplier(),
-        dkr::runtime::enhancements::water_lava_detail_multiplier());
+        behaviour, guest_graphics::view_distance_multiplier(), guest_graphics::animated_scenery_distance_multiplier(),
+        guest_graphics::billboard_effect_distance_multiplier(), guest_graphics::water_lava_detail_multiplier());
     context->r3 = static_cast<gpr>(dkr::runtime::enhancements::object_distance_before_multiplayer_reduction(
-        dkr::runtime::enhancements::presentation_profile(), authored, multiplier,
+        guest_graphics::presentation_profile(), authored, multiplier,
         static_cast<std::int32_t>(MEM_W(0, RdramAddress(dkr::runtime::enhancements_symbols::for_revision(
                                                             dkr::runtime::revision_addresses::selected_revision() ==
                                                             dkr::runtime::rom::Revision::UsV80)
@@ -465,9 +491,11 @@ extern "C" void dkr_keep_local_multiplayer_scenery(std::uint8_t* rdram, recomp_c
     using namespace dkr::runtime::enhancements;
     const auto object = static_cast<std::uint32_t>(context->r17);
     if (object < 0x80000000U || object > 0x807FFF80U ||
-        !scenery_retention_enabled_for_race_type(presentation_profile(), CurrentLevelRaceType(rdram),
-                                                 keep_hub_scenery_requested(), keep_track_scenery_requested(),
-                                                 keep_minigame_scenery_requested()))
+        !scenery_retention_enabled_for_race_type(
+            guest_graphics::presentation_profile(), CurrentLevelRaceType(rdram),
+            guest_graphics::keep_hub_scenery_requested() || SplitScreenFullDetail(rdram),
+            guest_graphics::keep_track_scenery_requested() || SplitScreenFullDetail(rdram),
+            guest_graphics::keep_minigame_scenery_requested() || SplitScreenFullDetail(rdram)))
         return;
     const auto header = static_cast<std::uint32_t>(MEM_W(0x40, RdramAddress(object)));
     if (header < 0x80000000U || header > 0x807FFF88U || MEM_HU(0x48, RdramAddress(object)) != 0 ||
@@ -488,15 +516,15 @@ extern "C" void dkr_maximise_persistent_water_detail(std::uint8_t* rdram, recomp
     const int authored =
         static_cast<std::int32_t>(MEM_W(kWaveViewDistanceOffset, RdramAddress(wave_controller_address())));
     const int effective = dkr::runtime::enhancements::effective_wave_view_distance(
-        dkr::runtime::enhancements::presentation_profile(), dkr::runtime::enhancements::water_lava_detail_multiplier(),
+        guest_graphics::presentation_profile(), guest_graphics::water_lava_detail_multiplier(),
         CurrentLevelRaceType(rdram), authored);
     MEM_W(kWaveViewDistanceOffset, RdramAddress(wave_controller_address())) = static_cast<gpr>(effective);
 }
 
 extern "C" void dkr_anchor_persistent_water_to_camera(std::uint8_t* rdram, recomp_context* context) {
-    if (!dkr::runtime::enhancements::persistent_water_override_enabled(
-            dkr::runtime::enhancements::presentation_profile(),
-            dkr::runtime::enhancements::water_lava_detail_multiplier(), CurrentLevelRaceType(rdram))) {
+    if (!dkr::runtime::enhancements::persistent_water_override_enabled(guest_graphics::presentation_profile(),
+                                                                       guest_graphics::water_lava_detail_multiplier(),
+                                                                       CurrentLevelRaceType(rdram))) {
         return;
     }
     const std::uint32_t camera = static_cast<std::uint32_t>(MEM_W(0, RdramAddress(scene_active_camera_address())));
@@ -515,7 +543,8 @@ extern "C" void dkr_anchor_persistent_water_to_camera(std::uint8_t* rdram, recom
 
 extern "C" void dkr_stabilise_persistent_water_transition(std::uint8_t* rdram, recomp_context*) {
     using namespace dkr::runtime::enhancements;
-    if (!persistent_water_override_enabled(presentation_profile(), water_lava_detail_multiplier(),
+    if (!persistent_water_override_enabled(guest_graphics::presentation_profile(),
+                                           guest_graphics::water_lava_detail_multiplier(),
                                            CurrentLevelRaceType(rdram))) {
         return;
     }
@@ -544,8 +573,8 @@ extern "C" void dkr_stabilise_persistent_water_transition(std::uint8_t* rdram, r
         }
         const std::uint32_t selection =
             static_cast<std::uint32_t>(MEM_W(selector_index * sizeof(std::uint32_t), RdramAddress(selections)));
-        if (persistent_water_hq_fade(presentation_profile(), water_lava_detail_multiplier(), selection != 0U, 0x80) !=
-            0) {
+        if (persistent_water_hq_fade(guest_graphics::presentation_profile(),
+                                     guest_graphics::water_lava_detail_multiplier(), selection != 0U, 0x80) != 0) {
             continue;
         }
         for (std::uint32_t offset = 0U; offset < kWaveModelFadeBytes; ++offset) {
@@ -558,10 +587,10 @@ extern "C" void dkr_extend_hub_segment_bitfield(std::uint8_t* rdram, recomp_cont
     const int race_type = CurrentLevelRaceType(rdram);
     const bool authored_region_visible = context->r12 != 0;
     const bool retention_active = dkr::runtime::enhancements::relax_scenery_segment_bitfield(
-        dkr::runtime::enhancements::presentation_profile(), race_type,
-        dkr::runtime::enhancements::scenery_retention_mode(), dkr::runtime::enhancements::keep_hub_scenery_requested(),
-        dkr::runtime::enhancements::keep_track_scenery_requested(),
-        dkr::runtime::enhancements::keep_minigame_scenery_requested());
+        guest_graphics::presentation_profile(), race_type, guest_graphics::scenery_retention_mode(),
+        guest_graphics::keep_hub_scenery_requested() || SplitScreenFullDetail(rdram),
+        guest_graphics::keep_track_scenery_requested() || SplitScreenFullDetail(rdram),
+        guest_graphics::keep_minigame_scenery_requested() || SplitScreenFullDetail(rdram));
     if (retention_active) {
         // At 0x80029D78 r12 is the original per-region bitfield result.
         // block_visible still performs the ordinary camera-plane test. This
@@ -595,27 +624,31 @@ extern "C" void dkr_extended_frustum_begin(std::uint8_t* rdram, recomp_context*)
     }
 
 #if DKR_RUNTIME_HAS_RT64
-    auto* window = static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window());
-    if (window == nullptr) {
-        return;
-    }
-    int width = 0;
-    int height = 0;
-    SDL_GetWindowSize(window, &width, &height);
-    if (width <= 0 || height <= 0) {
-        return;
+    float aspect;
+    int width = 0, height = 0;
+    if (guest_graphics::bound) {
+        width = guest_graphics::bound->width;
+        height = guest_graphics::bound->height;
+        aspect = guest_graphics::bound->view_aspect();
+    } else {
+        auto* window = static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window());
+        if (!window)
+            return;
+        SDL_GetWindowSize(window, &width, &height);
+        if (width <= 0 || height <= 0)
+            return;
+        aspect = dkr::display::view_aspect(width, height);
     }
     const int layout = static_cast<std::int32_t>(MEM_W(0, RdramAddress(viewport_layout_address())));
     float scale = dkr::runtime::enhancements::frustum_horizontal_scale(
-        dkr::runtime::enhancements::presentation_profile(), dkr::runtime::enhancements::fit_to_window_enabled(),
-        dkr::runtime::enhancements::extended_culling_enabled(), dkr::display::view_aspect(width, height), layout,
-        dkr::runtime::enhancements::frustum_guard_percent());
+        guest_graphics::presentation_profile(), guest_graphics::fit_to_window_enabled(),
+        guest_graphics::extended_culling_enabled(), aspect, layout, guest_graphics::frustum_guard_percent());
     const float retention_scale = dkr::runtime::enhancements::scenery_retention_frustum_scale(
-        dkr::runtime::enhancements::presentation_profile(), CurrentLevelRaceType(rdram),
-        dkr::runtime::enhancements::scenery_retention_mode(), dkr::runtime::enhancements::view_distance_multiplier(),
-        dkr::runtime::enhancements::keep_hub_scenery_requested(),
-        dkr::runtime::enhancements::keep_track_scenery_requested(),
-        dkr::runtime::enhancements::keep_minigame_scenery_requested());
+        guest_graphics::presentation_profile(), CurrentLevelRaceType(rdram), guest_graphics::scenery_retention_mode(),
+        guest_graphics::view_distance_multiplier(),
+        guest_graphics::keep_hub_scenery_requested() || SplitScreenFullDetail(rdram),
+        guest_graphics::keep_track_scenery_requested() || SplitScreenFullDetail(rdram),
+        guest_graphics::keep_minigame_scenery_requested() || SplitScreenFullDetail(rdram));
     scale = std::max(scale, retention_scale);
     if (scale <= 1.0001F) {
         return;
@@ -642,4 +675,21 @@ extern "C" void dkr_extended_frustum_end(std::uint8_t* rdram, recomp_context*) {
                         g_frustum_scope.saved[index]);
     }
     g_frustum_scope.active = false;
+}
+
+// render_scene, at retail's "numViewports < 2" test before the sky (funcs payload,
+// guest-hooks "split-screen-full-detail-sky"): every offline split viewport
+// draws the loaded level's skydome, including a custom track's chosen sky
+// (mtx_world_origin + skydome_render, which follows each viewport's camera).
+// Levels without a skydome keep the multiplayer gradient. Weather keeps its own
+// numViewports test and stays off.
+extern "C" int dkr_split_screen_sky(std::uint8_t* rdram) {
+    const int layout = MEM_W(0, RdramAddress(viewport_layout_address()));
+    if (layout < 1 || layout > 3)
+        return 0;
+    const std::uint32_t header_address =
+        static_cast<std::uint32_t>(MEM_W(0, RdramAddress(current_level_header_address())));
+    if (header_address < 0x80000000U || header_address > 0x80800000U - kLevelHeaderSkyDomeOffset - 1)
+        return 0;
+    return static_cast<std::int8_t>(MEM_BU(kLevelHeaderSkyDomeOffset, RdramAddress(header_address))) != -1 ? 1 : 0;
 }

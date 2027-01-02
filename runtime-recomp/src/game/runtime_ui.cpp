@@ -15,6 +15,8 @@
 #include "localisation/save_preview.hpp"
 #include "localisation/service.hpp"
 #include "crash_reports/reporting.hpp"
+#include "diagnostic_logs/native.hpp"
+#include "diagnostic_logs/panel.hpp"
 #include "controller_feedback/settings.hpp"
 #include "library_ui/policy.hpp"
 #include "library_ui/presentation.hpp"
@@ -32,8 +34,10 @@
 #include "netplay/session_chat/input_policy.hpp"
 #include "netplay/peer_relay/settings.hpp"
 #include "online_stability/wait_notice.hpp"
+#include "online_stability/present_probe.hpp"
 #include "online_stability/control.hpp"
 #include "online_profile/display_name_save.hpp"
+#include "online_profile/lobby_contact.hpp"
 #include "online_profile/profile_bridge.hpp"
 #include "mod_store/community_policy.hpp"
 #include "mod_store/overlay_images.hpp"
@@ -67,8 +71,10 @@
 #include "graphics_launch.hpp"
 #include "software_renderer.hpp"
 #include "achievements.hpp"
+#include "player_stats.hpp"
 #include <cfloat>
 #include <ctime>
+#include <utility>
 #include "texture_dump.hpp"
 #include "shared_saves.hpp"
 #include "mod_store.hpp"
@@ -81,6 +87,7 @@
 #include <charconv>
 #include "runtime_portable.hpp"
 #include "updates/update_service.hpp"
+#include "updates/update_process.hpp"
 #include "render_power_policy.hpp"
 #include "performance_trace.hpp"
 #include "mobile_graphics_preset.hpp"
@@ -125,6 +132,11 @@
 #include "mods/online_mod_runtime.hpp"
 #include "mods/online_library.hpp"
 #include "netplay/online_mod_sync_link.hpp"
+#include "netplay/session_chat/voice.hpp"
+#include "voice_ducking.hpp"
+#include "netplay/session_chat/race_faces.hpp"
+#include "netplay/session_chat/platform.hpp"
+#include "netplay/session_chat/map_anchor.hpp"
 #include "runtime_enhancements.hpp"
 #include "enhanced_water_settings.hpp"
 #include "modern_camera.hpp"
@@ -145,17 +157,18 @@
 #include "netplay/experimental_runtime_presence.hpp"
 #include "netplay/determinism_contract.hpp"
 #include "netplay/experimental_latency.hpp"
+#include "netplay/minigame_seats.hpp"
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
 #include "netplay/check_names.hpp"
 #include "netplay/experimental_rollback.hpp"
 #include "netplay/check_course.hpp"
 #include "netplay/experimental_runtime.hpp"
-#include "netplay/minigame_seats.hpp"
 #include "netplay/experimental_performance.hpp"
 #include "netplay/secure_channel.hpp"
 #endif
 #include "netplay/netplay_pacing_policy.hpp"
 #include "runtime_platform.hpp"
+#include "display_delivery.hpp"
 #include "runtime_support.hpp"
 #include "startup_performance.hpp"
 #include "runtime_telemetry.hpp"
@@ -183,7 +196,9 @@
 #include "render/rt64_shader_library.h"
 #include "render/rt64_generated_mip_config.h"
 #include "imgui/imgui.h"
+#include "track_lab/editor.hpp"
 #include "imgui/imgui_internal.h"
+#include "display_settings/stereo_hud.hpp"
 #include "imgui/imgui_impl_sdl2_custom.h"
 #include "imgui/backends/imgui_impl_sdlrenderer2.h"
 bool DkrReviewInputText(const char*, char*, size_t, const ImVec2&);
@@ -215,6 +230,7 @@ extern "C" bool dkr_show_metal_layer(void* ns_window_ptr, void* layer_ptr);
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iomanip>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -227,6 +243,7 @@ extern "C" bool dkr_show_metal_layer(void* ns_window_ptr, void* layer_ptr);
 #include <string>
 #include <thread>
 #include <vector>
+#include "discord_presence.hpp"
 
 #if DKR_RUNTIME_HAS_RT64
 extern "C" {
@@ -465,6 +482,18 @@ using ultramodern::renderer::Resolution;
 using ultramodern::renderer::WindowMode;
 
 std::filesystem::path g_config_directory;
+std::filesystem::path g_lab_test_file;
+std::filesystem::path g_lab_scratch;
+void FinishLabTest(const std::string& reason = {}) {
+    if (g_lab_test_file.empty())
+        return;
+    const bool ran = dkr::runtime::custom_tracks::end_lab_preview();
+    dkr::track_lab::report_test(std::exchange(g_lab_test_file, {}), ran, reason);
+    if (!g_lab_scratch.empty()) {
+        std::error_code ignored;
+        std::filesystem::remove_all(std::exchange(g_lab_scratch, {}), ignored);
+    }
+}
 bool g_skip_intro = false;
 int g_skip_intro_destination = 0;
 dkr::mods::ModLibrary g_legacy_imports;
@@ -650,7 +679,6 @@ char g_friend_search_edit[64]{};
 char g_friend_nickname[25]{};
 enum class TextEntryTarget {
     None,
-    RacerName,
     LobbyName,
     OnlineProfileName,
     FriendNickname,
@@ -665,7 +693,9 @@ TextEntryTarget g_text_entry_target = TextEntryTarget::None;
 char g_text_entry_edit[4097]{};
 char g_text_entry_custom[4097]{};
 std::string g_text_entry_heading;
+bool g_text_entry_chat = false;
 std::function<void(const std::string&)> g_text_entry_accept;
+std::function<void(const std::string&)> g_text_entry_cancel;
 std::size_t g_text_entry_capacity = 0;
 int g_text_entry_depth = 0;
 int g_text_entry_frame = -1;
@@ -679,7 +709,7 @@ int g_friend_invite_minutes = 60;
 int g_friend_filter = 0;
 int g_friend_sort = 0;
 bool g_friend_online_notifications = true;
-int g_friend_online_notification_position = 2;
+int g_friend_online_notification_position = 3;
 std::string g_friend_action_identity;
 bool g_friend_remove_pending = false;
 bool g_friend_block_pending = false;
@@ -692,7 +722,7 @@ void RequestLobbyInvitation(std::uint64_t, const std::string&);
 void DeclineLobbyInvitation(std::uint64_t, const std::string&);
 void PumpInviteLauncher(bool, bool);
 bool InviteUiVisible();
-void DrawInviteUi();
+void DrawInviteUi(float& occupied, bool example);
 void DrawInviteInbox(float);
 
 bool g_open_host_friend_invites = false;
@@ -702,7 +732,8 @@ std::atomic<bool> g_online_code_keyboard_cancel_requested{false};
 // The frame the Online lobby panel drew the start countdown itself.
 int g_online_countdown_panel_frame = -1;
 int g_online_host_control = static_cast<int>(dkr::runtime::netplay::HostControlPolicy::GuidedUntilCharacterSelect);
-int g_online_maximum_players = dkr::runtime::netplay::rollback_policy::maximum_players;
+constexpr int kDefaultHostRacers = static_cast<int>(dkr::runtime::netplay::kSupportedOnlinePlayers);
+int g_online_maximum_players = kDefaultHostRacers;
 int g_online_synchronization = static_cast<int>(dkr::runtime::netplay::SynchronizationMode::Rollback);
 bool g_online_experimental_rollback = true;
 bool g_online_automatic_backend = false;
@@ -722,14 +753,25 @@ bool g_online_record_replay = dkr::runtime::netplay::rollback_policy::record_rep
 bool g_online_development = dkr::runtime::netplay::rollback_policy::development;
 // Host "Full detail" rule for the next lobby (Rules::full_detail), off by default.
 bool g_online_full_detail = false;
+// Host "Adventure" rule for the next lobby (Rules::adventure, JOINTVENTURE for
+// 2 to 8 racers), off by default: a lobby plays Tracks unless the host picks it.
 int g_sdk2_tools_key = SDL_SCANCODE_F2;
 bool g_sdk2_key_capture = false, g_sdk2_tools_chord = true;
+struct SdkShortcutDraft {
+    int key = SDL_SCANCODE_UNKNOWN;
+    bool chord = true;
+    bool active = false;
+    bool cancel = false;
+} g_sdk2_shortcut;
 std::map<SDL_JoystickID, unsigned> g_sdk2_chord_held;
 bool g_online_development_consent = false;
+bool g_online_development_prompted = false;
 std::uint64_t g_online_development_room = 0;
 int g_online_save_seed_mode = static_cast<int>(dkr::runtime::saves::OnlineSaveSeedMode::ContinuePreviousSession);
 bool g_shared_online_policy_loaded = false;
 int g_online_input_profile = 0;
+// A local capture device name. An empty setting follows the system default.
+std::string g_voice_input_device;
 std::string g_online_action_status;
 std::string g_online_error_notification;
 std::string g_last_online_error;
@@ -887,12 +929,65 @@ constexpr ImVec4 kRaceBlue{0.04F, 0.43F, 0.63F, 1.0F};
 constexpr ImVec4 kCream{1.0F, 0.94F, 0.76F, 1.0F};
 // One visual shell for startup and the in-game menu. The backdrop remains
 // surface-specific; panel readability and borders must not drift apart.
-constexpr ImVec4 kMenuNavSurface{0.025F, 0.105F, 0.15F, 0.88F};
-constexpr ImVec4 kMenuNavBorder{1.0F, 0.67F, 0.08F, 0.92F};
-constexpr ImVec4 kMenuContentSurface{0.035F, 0.085F, 0.12F, 0.96F};
-constexpr ImVec4 kMenuContentBorder{0.12F, 0.62F, 0.58F, 0.88F};
+constexpr ImVec4 kMenuNavSurface{9.F / 255.F, 31.F / 255.F, 45.F / 255.F, .97F};
+constexpr ImVec4 kMenuNavBorder{1.F, 186.F / 255.F, 35.F / 255.F, 1.F};
+constexpr ImVec4 kMenuContentSurface{9.F / 255.F, 24.F / 255.F, 35.F / 255.F, 1.F};
+constexpr ImVec4 kMenuContentBorder{18.F / 255.F, 141.F / 255.F, 134.F / 255.F, 1.F};
 
 #include "runtime_ui_paddock.inl"
+int PinnedLayoutStep();
+int LibraryLayoutStep();
+
+// Both the launcher and the race menu draw their heading and tabs in the
+// outer panel. Only the part below those controls may consume wheel or
+// directional scrolling. Each section owns a separate ImGui scroll position.
+class PageScrollBody {
+    float& width_;
+    const float outer_;
+    bool active_ = false;
+
+  public:
+    PageScrollBody(const char* page, int section, float& width, bool enabled = true) : width_(width), outer_(width) {
+        // EndChild advances the parent by its own item spacing. Leaving too
+        // little room here also triggers the shared page's end padding.
+        const float clearance = std::max(10.F, ImGui::GetStyle().ItemSpacing.y + 2.F);
+        const float height = ImGui::GetContentRegionAvail().y - clearance;
+        // If the tabs alone fill the screen, retain scrolling as an escape
+        // hatch for tiny windows and oversized translated text.
+        if (!enabled || height < 108.F)
+            return;
+        active_ = true;
+        ImGui::PushID(section);
+        ImGui::BeginChild(page, {width, height}, false, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NavFlattened);
+        width_ = std::max(1.F, width - ImGui::GetStyle().ScrollbarSize - 3.F);
+        ImGui::PushItemWidth(width_);
+        ImGui::PushTextWrapPos(width_);
+    }
+    PageScrollBody(const PageScrollBody&) = delete;
+    PageScrollBody& operator=(const PageScrollBody&) = delete;
+    void finish() {
+        if (!active_)
+            return;
+        const int step = std::max(PinnedLayoutStep(), LibraryLayoutStep());
+        if (step >= 0) {
+            const auto* panel = ImGui::GetCurrentWindow();
+            const auto* parent = panel->ParentWindow;
+            const auto maximum = ImGui::GetScrollMaxY();
+            std::fprintf(stderr, "[pinned-panel] step=%d top=%.0f parent=%.0f parent-max=%.0f scroll=%.0f max=%.0f\n",
+                         step, panel->Pos.y, parent->Scroll.y, parent->ScrollMax.y, ImGui::GetScrollY(), maximum);
+            ImGui::SetScrollY(step % 2 ? maximum : 0.F);
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::PopItemWidth();
+        ImGui::EndChild();
+        ImGui::PopID();
+        width_ = outer_;
+        active_ = false;
+    }
+    ~PageScrollBody() {
+        finish();
+    }
+};
 #include "localisation/literal_ui.inl"
 #include "localisation/font_ui.inl"
 
@@ -1497,6 +1592,59 @@ void DrawPageHeading(const char* text, bool title = false, float size_override =
     ImGui::Dummy({std::min(width, available_width), extent.y + outline + 2.0F});
 }
 
+// Keep the first tab at the same offset even when a page has no actions.
+// Stacked actions on narrow layouts may extend the header.
+void FinishPageHeader(ImVec2 origin, float bottom) {
+    ImGui::SetCursorScreenPos(origin);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0.F, 0.F});
+    ImGui::Dummy({0.F, std::max(64.F, bottom - origin.y) + 10.F});
+    ImGui::PopStyleVar();
+}
+
+void PaintPageAction(const PaddockPress& press, bool warm) {
+    PaddockPanelStyle panel;
+    panel.radii = {8.F, 16.F, 8.F, 8.F};
+    panel.fill =
+        PaddockMix(PaddockRgb(warm ? 0xB94B1A : 0x086D91), PaddockRgb(warm ? 0xD65B1E : 0x0785A6), press.hover);
+    panel.border = PaddockMix(PaddockRgb(warm ? 0xFFD06B : 0x4DD9E7), PaddockRgb(0xFFE39C), press.hover);
+    panel.border_width = 2.F;
+    panel.drop = PaddockRgb(warm ? 0x5E240F : 0x033851);
+    panel.drop_offset = 3.F;
+    panel.highlight = PaddockRgb(0xFFFFFF, 38U);
+    panel.highlight_width = 2.F;
+    PaddockPanel(ImGui::GetWindowDrawList(), press.min, press.max, panel);
+}
+
+bool PageHeaderButton(const char* label, float width, float height = 44.F, const char* hint = nullptr,
+                      bool disabled = false) {
+    const auto caption = dkr::localisation::label(label);
+    const char* start = caption.c_str();
+    const std::string_view text(start, static_cast<std::size_t>(PaddockLabelEnd(start) - start));
+    ImGui::BeginDisabled(disabled);
+    const auto press = PaddockBeginPress(start, {width, height});
+    PaintPageAction(press, text == "?");
+    const float room = std::max(1.F, width - 14.F);
+    auto type = PaddockSign(text == "?" ? 22.F : 16.F, 1.F);
+    if (PaddockMeasure(type, text) > room)
+        type = PaddockReading(14.F, true, 1.2F);
+    const auto shown = PaddockEllipsize(type, text, room);
+    const ImVec2 at{press.min.x + std::round((width - PaddockMeasure(type, shown)) * .5F),
+                    press.min.y + std::round((height - type.line) * .5F)};
+    auto* draw = ImGui::GetWindowDrawList();
+    PaddockDrawRun(draw, type, {at.x, at.y + 2.F}, PaddockCol(0x000000, 70U), shown.data(),
+                   shown.data() + shown.size());
+    PaddockDrawRun(draw, type, at, PaddockCol(0xFFF6DA), shown.data(), shown.data() + shown.size());
+    PaddockEndPress(press, 9.F);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) || press.focused) {
+        if (hint)
+            ImGui::SetTooltip("%s", dkr::localisation::source(hint).data());
+        else if (shown != text)
+            ImGui::SetTooltip("%s", std::string(text).c_str());
+    }
+    return press.pressed;
+}
+
 void RememberModernGraphics(const GraphicsConfig& config) {
     g_modern_resolution = config.res_option;
     g_modern_aspect = config.ar_option == AspectRatio::Original ? AspectRatio::Original : AspectRatio::Expand;
@@ -1703,6 +1851,36 @@ void ApplyLoadedOverlays(const dkr::overlay::Settings& loaded) {
     g_controller_input_overlay_position = loaded.controller_input_position;
 }
 
+struct WindowPreview {
+    WindowMode previous = WindowMode::Windowed;
+    bool decorated = true;
+    bool exclusive = false;
+    Uint64 deadline = 0;
+    bool start(SDL_Window* win, WindowMode old_mode, int choice) {
+        if (deadline ||
+            !dkr::runtime::launcher::apply_window_mode(win, dkr::delivery::fullscreen_choice(choice), choice == 3))
+            return false;
+        previous = old_mode;
+        decorated = !dkr::delivery::borderless.load();
+        exclusive = dkr::delivery::exclusive.load();
+        deadline = SDL_GetTicks64() + 15000;
+        return true;
+    }
+};
+WindowPreview g_display_preview;
+
+void DrawWindowGrip() {
+    if (!dkr::delivery::grip.load(std::memory_order_relaxed) || dkr::runtime::time_trial::exporting_video())
+        return;
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    auto* canvas = ImGui::GetForegroundDrawList();
+    const float x = size.x * 0.5f;
+    canvas->AddRectFilled({x - 31, 11}, {x + 31, 21}, IM_COL32(2, 23, 36, 195), 5);
+    canvas->AddRectFilled({x - 28, 13}, {x + 28, 19}, IM_COL32(248, 232, 184, 244), 3);
+    for (float inset : {8.f, 13.f, 18.f})
+        canvas->AddLine({size.x - inset, size.y - 4}, {size.x - 4, size.y - inset}, IM_COL32(245, 217, 142, 255), 2);
+}
+
 void SaveSettings() {
     std::error_code error;
     std::filesystem::create_directories(g_config_directory, error);
@@ -1724,7 +1902,17 @@ void SaveSettings() {
         output << "skip_intro_destination=" << g_skip_intro_destination << '\n';
         output << "presentation_profile=" << static_cast<int>(dkr::runtime::enhancements::presentation_profile())
                << '\n';
-        output << "window_mode=" << static_cast<int>(config.wm_option) << '\n';
+        output << "display_sync=" << static_cast<int>(dkr::delivery::selected.load()) << '\n';
+        output << "window_borderless="
+               << static_cast<int>(g_display_preview.deadline ? !g_display_preview.decorated
+                                                              : dkr::delivery::borderless.load())
+               << '\n';
+        output << "window_exclusive="
+               << static_cast<int>(g_display_preview.deadline ? g_display_preview.exclusive
+                                                              : dkr::delivery::exclusive.load())
+               << '\n';
+        output << "window_mode="
+               << static_cast<int>(g_display_preview.deadline ? g_display_preview.previous : config.wm_option) << '\n';
         output << "resolution=" << static_cast<int>(config.res_option) << '\n';
         output << "aspect=" << static_cast<int>(config.ar_option) << '\n';
         output << "antialiasing=" << static_cast<int>(config.msaa_option) << '\n';
@@ -1781,6 +1969,8 @@ void SaveSettings() {
                << '\n';
         output << "modern_keep_minigame_scenery="
                << (dkr::runtime::enhancements::keep_minigame_scenery_requested() ? 1 : 0) << '\n';
+        output << "modern_split_screen_full_detail="
+               << (dkr::runtime::enhancements::split_screen_full_detail_requested() ? 1 : 0) << '\n';
         output << "modern_scenery_retention_mode="
                << static_cast<int>(dkr::runtime::enhancements::scenery_retention_mode()) << '\n';
         output << "modern_animated_scenery_distance_multiplier="
@@ -1896,6 +2086,9 @@ void SaveSettings() {
         output << "online_save_policy=2\n";
         output << "online_save_seed_mode=" << g_online_save_seed_mode << '\n';
         output << "online_input_profile=" << g_online_input_profile << '\n';
+        output << "voice_ducking=" << dkr::runtime::audio::voice_ducking.setting.load() << '\n';
+        if (!g_voice_input_device.empty())
+            output << "voice_input_device=" << g_voice_input_device << '\n';
         output << "friend_online_notifications=" << (g_friend_online_notifications ? 1 : 0) << '\n';
         output << "friend_online_notification_position=" << g_friend_online_notification_position << '\n';
         output << "online_guide_acknowledged_version=" << g_online_guide_acknowledged_version << '\n';
@@ -2035,6 +2228,8 @@ bool LoadLegacyBindingSetting(const std::string& key, int number) {
 }
 
 void LoadSettings() {
+    g_voice_input_device.clear();
+    dkr::runtime::audio::voice_ducking.setting = dkr::runtime::audio::default_ducking;
     dkr::library_ui::skip_launcher = false;
     dkr::runtime::speedrunning::options.reset();
     dkr::localisation::detect_system_language();
@@ -2080,6 +2275,18 @@ void LoadSettings() {
         }
         const std::string key = line.substr(0, separator);
         const std::string value = line.substr(separator + 1);
+        if (key == "voice_ducking") {
+            int level = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), level);
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && level >= 0 && level <= 3)
+                dkr::runtime::audio::voice_ducking.setting = level;
+            continue;
+        }
+        if (key == "voice_input_device") {
+            if (value.find_first_of("\r\n\0", 0, 3) == std::string::npos)
+                g_voice_input_device = value;
+            continue;
+        }
         if (key == "skip_launcher") {
             dkr::library_ui::skip_launcher = dkr::library_ui::parse_skip_launcher(value);
             continue;
@@ -2103,7 +2310,8 @@ void LoadSettings() {
         if (key == "sdk2_tools_key") {
             int scancode = 0;
             const auto parsed = std::from_chars(value.data(), value.data() + value.size(), scancode);
-            if (parsed.ec == std::errc{} && scancode > 0 && scancode < SDL_NUM_SCANCODES)
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
+                scancode >= SDL_SCANCODE_UNKNOWN && scancode < SDL_NUM_SCANCODES)
                 g_sdk2_tools_key = scancode;
             continue;
         }
@@ -2339,6 +2547,14 @@ void LoadSettings() {
                 profile_value_valid =
                     number == static_cast<int>(dkr::runtime::enhancements::PresentationProfile::Accurate) ||
                     number == static_cast<int>(dkr::runtime::enhancements::PresentationProfile::Modern);
+            } else if (key == "display_sync" && number >= 0 && number <= 2) {
+                dkr::delivery::selected.store(static_cast<dkr::delivery::Sync>(number));
+            } else if (key == "window_borderless" && (number == 0 || number == 1)) {
+                dkr::delivery::borderless.store(number != 0);
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__))
+            } else if (key == "window_exclusive" && (number == 0 || number == 1)) {
+                dkr::delivery::exclusive.store(number != 0);
+#endif
             } else if (key == "window_mode" && number >= 0 && number < 2) {
                 config.wm_option = static_cast<WindowMode>(number);
             } else if (key == "resolution" && number >= 0 && number < 3) {
@@ -2383,9 +2599,7 @@ void LoadSettings() {
             } else if (key == "online_host_control") {
                 g_online_host_control = number >= 0 && number <= 2 ? number : 0;
             } else if (key == "online_maximum_players") {
-                g_online_maximum_players = number >= 2 && number <= int(dkr::runtime::netplay::kSupportedOnlinePlayers)
-                                               ? number
-                                               : dkr::runtime::netplay::rollback_policy::maximum_players;
+                g_online_maximum_players = number >= 2 && number <= kDefaultHostRacers ? number : kDefaultHostRacers;
             } else if (key == "online_synchronization") {
                 g_online_synchronization = std::clamp(number, 0, 1);
                 has_legacy_backend_setting = true;
@@ -2436,6 +2650,8 @@ void LoadSettings() {
                 dkr::runtime::enhancements::set_view_distance_multiplier(number);
             } else if (key == "modern_scenery_settings_version") {
                 modern_scenery_settings_v2 = number >= 2;
+            } else if (key == "modern_split_screen_full_detail") {
+                dkr::runtime::enhancements::set_split_screen_full_detail_enabled(number != 0);
             } else if (key == "modern_keep_hub_scenery") {
                 dkr::runtime::enhancements::set_keep_hub_scenery_enabled(number != 0);
                 if (number != 0 && !modern_scenery_settings_v2) {
@@ -3335,7 +3551,13 @@ bool BeginPaddedModal(const char* name, ImGuiWindowFlags flags = 0, const ImVec2
         return BeginPaddockModalWindow(name, flags);
 #else
     if (g_paddock_modal_windows > 0) {
-        return BeginPaddockModalWindow(name, flags | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        if (ImGui::IsPopupOpen(name)) {
+            const ImVec2 screen = ImGui::GetMainViewport()->WorkSize;
+            ImGui::SetNextWindowSizeConstraints({0.F, 0.F},
+                                                {std::max(1.F, screen.x - 24.F), std::max(1.F, screen.y - 40.F)});
+        }
+        return BeginPaddockModalWindow(name,
+                                       flags & ~(ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse));
     }
 #endif
         // Fit smaller screens without changing normal-size layouts. Let the
@@ -3346,10 +3568,10 @@ bool BeginPaddedModal(const char* name, ImGuiWindowFlags flags = 0, const ImVec2
     ImGui::SetNextWindowSizeConstraints({0.0F, 0.0F},
                                         {std::max(screen.x - 24.0F, 1.0F), std::max(screen.y - 40.0F, 1.0F)});
 #endif
-    if (!ImGui::IsPopupOpen(name))
-        return ImGui::BeginPopupModal(name, nullptr, flags);
-    const dkr::runtime::ui::ScopedDialogStyle style(padding, 18.0F);
-    return ImGui::BeginPopupModal(name, nullptr, flags);
+    const bool visible = dkr::runtime::ui::begin_dialog_modal(name, nullptr, flags, padding);
+    if (visible)
+        g_paddock_modal_frame = ImGui::GetFrameCount();
+    return visible;
 }
 
 void DrawTexturePackImportModal() {
@@ -3364,13 +3586,15 @@ void DrawTexturePackImportModal() {
     constexpr const char* popup_name = "Importing texture pack";
     ImGui::OpenPopup(popup_name);
     ImGui::SetNextWindowSize({540.0F, 0.0F}, ImGuiCond_Appearing);
-    if (!BeginPaddedModal(popup_name, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const PaddockFlatScope paddock;
+    if (!BeginPaddockModalWindow(popup_name, ImGuiWindowFlags_AlwaysAutoResize)) {
         return;
     }
 
-    ImGui::TextUnformatted(state.running     ? "IMPORTING TEXTURE PACK"
-                           : state.succeeded ? "TEXTURE PACK IMPORTED"
-                                             : "TEXTURE PACK COULDN'T BE IMPORTED");
+    if (!state.running)
+        PaddockText(PaddockReading(16.F, true), PaddockRgb(0xFFF5D8),
+                    state.succeeded ? "TEXTURE PACK IMPORTED" : "TEXTURE PACK COULDN'T BE IMPORTED",
+                    ImGui::GetContentRegionAvail().x);
     ImGui::Dummy({0.0F, 8.0F});
     ImGui::TextWrapped("%s", state.stage.empty() ? "Inspecting the selected archive..."
                                                  : dkr::runtime::copy::progress(state.stage).c_str());
@@ -3460,12 +3684,28 @@ void DrawPaddockLegacyModImportModal() {
 
 void DrawModLaunchModal() {
     const auto state = g_mod_launch.snapshot();
+    static bool hidden = false;
+    if (!state.modal || !state.busy)
+        hidden = false;
     if (!state.modal)
         return;
+    if (hidden) {
+        const auto* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos({vp->WorkPos.x + vp->WorkSize.x - 16.F, vp->WorkPos.y + 16.F}, ImGuiCond_Always,
+                                {1.F, 0.F});
+        if (ImGui::Begin("##launch-progress", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing)) {
+            if (PaddockButton("Show launch progress", PaddockButtonKind::Settings))
+                hidden = false;
+        }
+        ImGui::End();
+        return;
+    }
     constexpr const char* name = "Preparing custom game";
     ImGui::OpenPopup(name);
-    ImGui::SetNextWindowSize({std::min(600.0F, ImGui::GetIO().DisplaySize.x - 48.0F), 0}, ImGuiCond_Appearing);
-    if (!BeginPaddedModal(name, ImGuiWindowFlags_AlwaysAutoResize))
+    ImGui::SetNextWindowSize({std::min(640.0F, ImGui::GetIO().DisplaySize.x - 48.0F), 0}, ImGuiCond_Appearing);
+    if (!BeginPaddockModalWindow(name, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
         return;
     if (state.busy) {
         const auto cursor = ImGui::GetCursorScreenPos();
@@ -3475,7 +3715,12 @@ void DrawModLaunchModal() {
         draw->PathStroke(ImGui::GetColorU32(kWarm), 0, 3);
         ImGui::Dummy({28, 26});
         ImGui::TextWrapped("%s", dkr::runtime::copy::progress(state.stage).c_str());
-        if (ImGui::Button("CANCEL LAUNCH", {ImGui::GetContentRegionAvail().x, 42})) {
+        if (PaddockButton("Hide", PaddockButtonKind::Plain)) {
+            hidden = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (PaddockButton("Cancel launch", PaddockButtonKind::Destructive)) {
             g_mod_launch.cancel();
             ImGui::CloseCurrentPopup();
         }
@@ -3994,7 +4239,7 @@ void BrandBlock(float available_width, float maximum_size = 230.0F, bool animate
     const float facing = animate_as_coin ? std::cos(phase) : 1.0F;
     // Swap faces only while the coin is edge-on, so the change is hidden by
     // the deliberately narrow silhouette rather than flashing mid-rotation.
-    const std::size_t face = animate_as_coin && facing < 0.0F ? 1U : 0U;
+    const std::size_t face = animate_as_coin && facing < 0.0F && g_brand_logo_rects[1] >= 0 ? 1U : 0U;
     if (g_brand_logo_rects[face] >= 0) {
         ImFontAtlas* atlas = ImGui::GetIO().Fonts;
         const ImFontAtlasCustomRect* rect = atlas->GetCustomRectByIndex(g_brand_logo_rects[face]);
@@ -4002,7 +4247,7 @@ void BrandBlock(float available_width, float maximum_size = 230.0F, bool animate
             atlas->TexHeight > 0) {
             const float block_size = std::max(std::min(available_width, maximum_size), 1.0F);
             const float natural_aspect = static_cast<float>(rect->Width) / static_cast<float>(rect->Height);
-            float image_width = block_size;
+            float image_width = std::min(available_width, block_size * natural_aspect);
             float image_height = image_width / natural_aspect;
             if (image_height > block_size) {
                 image_height = block_size;
@@ -4043,29 +4288,10 @@ void BrandBlock(float available_width, float maximum_size = 230.0F, bool animate
     PopHeadingFont(true);
 }
 
-struct MenuPanelLayout {
-    float margin;
-    float height;
-    float sidebar_width;
-    float content_x;
-    float content_width;
-    float padding;
-    float inner_width;
-};
+using dkr::library_ui::MenuPanelLayout;
 
 MenuPanelLayout CalculateMenuPanelLayout(ImVec2 available) {
-    const float width = std::floor(available.x);
-    const float height = std::floor(available.y);
-    const float margin = std::round(std::clamp(width * 0.022F, 16.0F, 34.0F));
-    const float gap = std::round(std::clamp(width * 0.018F, 14.0F, 28.0F));
-    const float minimum_sidebar = available.x < 980.0F ? 190.0F : 230.0F;
-    const float sidebar = std::round(
-        std::clamp(width * 0.235F, minimum_sidebar, std::max(minimum_sidebar, std::min(340.0F, width * 0.34F))));
-    const float content_x = margin + sidebar + gap;
-    const float content_width = std::max(std::floor(width - content_x - margin), 320.0F);
-    const float padding = std::round(std::clamp(content_width * 0.045F, 20.0F, 44.0F));
-    return {margin,  std::max(std::floor(height - margin * 2.0F), 1.0F), sidebar, content_x, content_width,
-            padding, std::max(content_width - padding * 2.0F, 1.0F)};
+    return dkr::library_ui::menu_panel_layout(available.x, available.y);
 }
 
 struct SidebarLayout {
@@ -4079,21 +4305,24 @@ struct SidebarLayout {
 };
 
 SidebarLayout CalculateSidebarLayout(float panel_height, float panel_width) {
+    // Reserve a fixed block across both faces so the navigation never moves during a turn.
+    if (panel_height >= dkr::library_ui::CompactRailHeight) {
+        const float logo = std::round(std::clamp(panel_height - 668.F, 92.F, 156.F));
+        return {13.F, logo, 46.F, 0.F, 10.F, 0.F, 9.F};
+    }
     SidebarLayout result{};
-    const bool compact = panel_height < 840.0F;
-    result.padding = std::clamp(panel_height * 0.020F, 10.0F, compact ? 16.0F : 24.0F);
-    result.item_spacing_y = compact ? 6.0F : 8.0F;
-    result.brand_gap = compact ? 10.0F : 18.0F;
-    result.action_section_gap = compact ? 10.0F : 16.0F;
-    result.action_gap = compact ? 6.0F : 8.0F;
+    result.padding = std::clamp(panel_height * 0.020F, 10.0F, 16.0F);
+    result.item_spacing_y = 6.F;
+    result.brand_gap = 10.F;
+    result.action_section_gap = 10.F;
+    result.action_gap = 6.F;
 
     constexpr float kMinimumLogoSize = 48.0F;
     constexpr float kMinimumButtonHeight = 30.0F;
     constexpr float kButtonCount = static_cast<float>(kSidebarOrder.size() - 1);
     constexpr float kItemSpacingCount = kButtonCount + 3.0F;
-    const float desired_logo =
-        std::min(compact ? 112.0F : 218.0F, std::max(panel_width - result.padding * 2.0F, kMinimumLogoSize));
-    const float desired_button = compact ? 40.0F : 46.0F;
+    const float desired_logo = std::min(112.F, std::max(panel_width - result.padding * 2.0F, kMinimumLogoSize));
+    constexpr float desired_button = 40.F;
     const float fixed_height = dkr::library_ui::NavigationToggleHeight + result.padding * 2.0F + result.brand_gap +
                                result.action_section_gap + result.action_gap +
                                result.item_spacing_y * kItemSpacingCount;
@@ -4125,11 +4354,9 @@ void SidebarActionGap(float width, float gap) {
     ImGui::Dummy({0.0F, gap});
 }
 
-// The current page's rail button: PLAY keeps its green, the others turn red,
-// and a cream stripe marks the inner left edge without moving the label
-// (.sidebar .race-button[aria-current="page"]::after).
-void PushSidebarButtonColour(int page, bool current) {
-    ImGui::PushStyleColor(ImGuiCol_Button, page == 0 ? kAccent : current ? kRaceRed : kRaceBlue);
+// Play and its subpages use the same active stripe and fill as the other routes.
+void PushSidebarButtonColour(bool current) {
+    ImGui::PushStyleColor(ImGuiCol_Button, current ? IM_COL32(232, 51, 35, 255) : IM_COL32(14, 109, 155, 255));
 }
 
 void DrawSidebarCurrentStripe() {
@@ -4151,7 +4378,7 @@ bool SidebarButton(const char* label, int page, int& sidebar_selection, float wi
     const auto caption = dkr::localisation::label(label);
     label = caption.c_str();
     const bool current = dkr::library_ui::sidebar_parent(sidebar_selection) == page;
-    PushSidebarButtonColour(page, current);
+    PushSidebarButtonColour(current);
     const bool pressed = ImGui::Button(label, {width, height});
     ImGui::PopStyleColor();
     if (current)
@@ -4169,7 +4396,7 @@ bool LauncherSidebarButton(const char* label, int target_page, int& page, int& s
     const auto caption = dkr::localisation::label(label);
     label = caption.c_str();
     const bool current = dkr::library_ui::sidebar_parent(sidebar_selection) == target_page;
-    PushSidebarButtonColour(target_page, current);
+    PushSidebarButtonColour(current);
     const bool pressed = ImGui::Button(label, {width, height});
     ImGui::PopStyleColor();
     if (current)
@@ -4567,10 +4794,6 @@ TextEntrySpec GetTextEntrySpec(TextEntryTarget target) {
     switch (target) {
     case TextEntryTarget::HudPresetName:
         return {g_hud_preset_name, sizeof(g_hud_preset_name), "NAME HUD PRESET", "PRESET NAME", "SAVE PRESET", false};
-    case TextEntryTarget::RacerName:
-        return {g_online_player_name, sizeof(g_online_player_name),
-                "ENTER RACER NAME",   "RACER NAME",
-                "USE RACER NAME",     false};
     case TextEntryTarget::LobbyName:
         return {g_online_room_name, sizeof(g_online_room_name), "ENTER LOBBY NAME",
                 "LOBBY NAME",       "USE LOBBY NAME",           false};
@@ -4597,7 +4820,11 @@ TextEntrySpec GetTextEntrySpec(TextEntryTarget target) {
                 "APPLY SEARCH",
                 true};
     case TextEntryTarget::Custom:
-        return {g_text_entry_custom,     g_text_entry_capacity, g_text_entry_heading.c_str(), "Enter text", "Apply",
+        return {g_text_entry_custom,
+                g_text_entry_capacity,
+                g_text_entry_heading.c_str(),
+                "Enter text",
+                g_text_entry_chat ? "Send" : "Apply",
                 g_text_entry_allow_empty};
     case TextEntryTarget::None:
         break;
@@ -4628,13 +4855,16 @@ void RequestTextEntryKeyboard(TextEntryTarget target) {
 // Copy the value, never a pointer into a temporary field or a movable cup.
 // Callers re-resolve their stable package/cup ID when accepting the edit.
 void RequestCustomTextKeyboard(const char* heading, const std::string& value, std::size_t capacity,
-                               std::function<void(const std::string&)> accept, bool allow_empty = true) {
+                               std::function<void(const std::string&)> accept, bool allow_empty = true,
+                               bool chat = false, std::function<void(const std::string&)> cancel = {}) {
+    g_text_entry_chat = chat;
     g_text_entry_capacity = std::clamp(capacity, std::size_t(1), sizeof(g_text_entry_custom));
     const auto length = TextEntryPrefix(value.c_str(), value.size(), g_text_entry_capacity - 1);
     std::memcpy(g_text_entry_custom, value.data(), length);
     g_text_entry_custom[length] = '\0';
     g_text_entry_heading = heading;
     g_text_entry_accept = std::move(accept);
+    g_text_entry_cancel = std::move(cancel);
     g_text_entry_allow_empty = allow_empty;
     RequestTextEntryKeyboard(TextEntryTarget::Custom);
 }
@@ -4649,6 +4879,7 @@ void CommitTextEntry() {
     spec.value[length] = '\0';
 
     if (target == TextEntryTarget::Custom && g_text_entry_accept) {
+        g_text_entry_cancel = {};
         auto accept = std::move(g_text_entry_accept);
         accept(std::string(spec.value));
     }
@@ -4664,15 +4895,15 @@ void CommitTextEntry() {
         } else {
             g_online_action_status = "Friend nickname saved.";
         }
-    } else if (target == TextEntryTarget::RacerName || target == TextEntryTarget::LobbyName) {
+    } else if (target == TextEntryTarget::LobbyName) {
         SaveSettings();
     }
 }
 
 void DrawTextEntryKeyboard() {
     constexpr const char* kPopupName = "ENTER DKR-R TEXT";
-    const std::string kAlphabet = g_text_entry_lowercase ? "abcdefghijklmnopqrstuvwxyz0123456789-_.',!?/:@+()&"
-                                                         : "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.',!?/:@+()&";
+    const std::string kAlphabet = g_text_entry_lowercase ? "1234567890qwertyuiopasdfghjkl'zxcvbnm,.-_!?/:@+()&"
+                                                         : "1234567890QWERTYUIOPASDFGHJKL'ZXCVBNM,.-_!?/:@+()&";
     constexpr int kColumns = 10;
 
     // A keyboard belongs to its invoking modal, not the launcher behind it.
@@ -4693,6 +4924,7 @@ void DrawTextEntryKeyboard() {
     if (!ImGui::IsPopupOpen(kPopupName)) {
         g_text_entry_target = TextEntryTarget::None;
         g_text_entry_accept = {};
+        g_text_entry_cancel = {};
         return;
     }
     g_text_entry_frame = ImGui::GetFrameCount();
@@ -4701,26 +4933,40 @@ void DrawTextEntryKeyboard() {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const bool compact = display.y < 700.0F;
     ImGui::SetNextWindowSize(
-        {std::min(760.0F, std::max(display.x - 32.0F, 1.0F)), std::min(690.0F, std::max(display.y - 32.0F, 1.0F))},
+        {std::min(760.0F, std::max(display.x - 32.0F, 1.0F)), std::min(548.0F, std::max(display.y - 32.0F, 1.0F))},
         ImGuiCond_Appearing);
-    if (!BeginPaddedModal(kPopupName, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
+    if (!BeginPaddedModal(kPopupName,
+                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar,
+                          {18.F, 16.F})) {
         return;
     }
 
-    PushHeadingFont();
-    ImGui::TextUnformatted(spec.heading);
-    PopHeadingFont();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.F, 6.F});
+    const float content = ImGui::GetContentRegionAvail().x;
+    const bool chat_keyboard = g_text_entry_target == TextEntryTarget::Custom && g_text_entry_chat;
+    const auto chat_before = chat_keyboard ? std::hash<std::string_view>{}(g_text_entry_edit) : 0;
+    const auto shortcut = [chat_keyboard](ImGuiKey key) {
+        if (!chat_keyboard || ImGui::IsWindowAppearing() || !ImGui::IsWindowFocused())
+            return false;
+        const auto owner = ImGui::GetID("chat-shortcuts");
+        ImGui::SetKeyOwner(key, owner, ImGuiInputFlags_LockThisFrame);
+        return ImGui::IsKeyPressed(key, owner, ImGuiInputFlags_None);
+    };
+    const bool symbols = shortcut(ImGuiKey_GamepadR1);
+    PaddockText(PaddockSign(23.F, 1.18F), PaddockRgb(0xFFF5D8), dkr::localisation::source(spec.heading), content);
     if (!compact)
-        ImGui::TextWrapped("D-pad to select. A to enter.");
-    ImGui::Dummy({0.0F, 8.0F});
+        PaddockText(PaddockReading(15.F, false, 1.2F), PaddockRgb(0xB9D2DF),
+                    dkr::localisation::source(
+                        chat_keyboard
+                            ? "D-pad move   A type   B back   X delete   Y space   LB case   RB symbols   Start send"
+                            : "D-pad to select. A to enter."),
+                    content);
     ImGui::SetNextItemWidth(-1.0F);
     {
         const ControlFontScope scope;
         ImGui::InputTextWithHint("##general-text-entry", spec.hint, g_text_entry_edit, spec.capacity);
     }
-    ImGui::Dummy({0.0F, 8.0F});
-
-    const float spacing = compact ? 4.0F : 8.0F;
+    const float spacing = compact ? 4.0F : 6.0F;
     const float key_width = std::max((ImGui::GetContentRegionAvail().x - spacing * static_cast<float>(kColumns - 1)) /
                                          static_cast<float>(kColumns),
                                      1.0F);
@@ -4728,14 +4974,32 @@ void DrawTextEntryKeyboard() {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing, spacing});
     for (std::size_t index = 0U; index < kAlphabet.size(); ++index) {
         char key_label[2]{kAlphabet[index], '\0'};
-        if (ImGui::Button(key_label, {key_width, key_height})) {
+        // Each key is a literal glyph. The launcher action highlight and
+        // string localisation would obscure punctuation and the active key.
+        if (symbols && index == 40U)
+            ImGui::SetKeyboardFocusHere();
+        ImGui::PushID(static_cast<int>(index));
+        const auto key = PaddockBeginPress("##character", {key_width, key_height});
+        auto* list = ImGui::GetWindowDrawList();
+        const auto type = PaddockReading(18.F, true, 1.2F);
+        const bool selected = key.focused || key.hovered;
+        PaddockFill(list, key.min, key.max, PaddockRound(6.F), PaddockCol(selected ? 0xA53421 : 0x103E52));
+        PaddockStroke(list, key.min, key.max, PaddockRound(6.F), PaddockCol(selected ? 0xFFBF49 : 0x2D728D),
+                      selected ? 2.F : 1.F);
+        PaddockDrawRun(list, type,
+                       {key.min.x + (key_width - PaddockMeasure(type, key_label)) * .5F,
+                        key.min.y + (key_height - type.line) * .5F},
+                       PaddockCol(0xFFF5D8), key_label, key_label + 1);
+        PaddockEndPress(key, 6.F, .98F);
+        ImGui::PopID();
+        if (key.pressed) {
             const std::size_t length = std::strlen(g_text_entry_edit);
             if (length < spec.capacity - 1U) {
                 g_text_entry_edit[length] = kAlphabet[index];
                 g_text_entry_edit[length + 1U] = '\0';
             }
         }
-        if (index == 0U && ImGui::IsWindowAppearing()) {
+        if (index == 10U && ImGui::IsWindowAppearing()) {
             ImGui::SetItemDefaultFocus();
         }
         if ((index + 1U) % static_cast<std::size_t>(kColumns) != 0U) {
@@ -4750,7 +5014,8 @@ void DrawTextEntryKeyboard() {
     const float edit_action_width = std::max((action_region_width - action_gap * 3.0F) / 4.0F, 1.0F);
     const float finish_action_width = std::max((action_region_width - action_gap) * 0.5F, 1.0F);
     const float action_height = compact ? 32.0F : 44.0F;
-    if (PaddockButton("Space", PaddockButtonKind::Plain, edit_action_width, action_height)) {
+    if (PaddockButton("Space", PaddockButtonKind::Plain, edit_action_width, action_height) ||
+        shortcut(ImGuiKey_GamepadFaceUp)) {
         const std::size_t length = std::strlen(g_text_entry_edit);
         if (length < spec.capacity - 1U) {
             g_text_entry_edit[length] = ' ';
@@ -4758,7 +5023,8 @@ void DrawTextEntryKeyboard() {
         }
     }
     ImGui::SameLine();
-    if (PaddockButton("Backspace", PaddockButtonKind::Plain, edit_action_width, action_height)) {
+    if (PaddockButton("Backspace", PaddockButtonKind::Plain, edit_action_width, action_height) ||
+        shortcut(ImGuiKey_GamepadFaceLeft)) {
         const std::size_t length = std::strlen(g_text_entry_edit);
         if (length > 0U) {
             auto previous = length - 1U;
@@ -4773,34 +5039,143 @@ void DrawTextEntryKeyboard() {
     }
     ImGui::SameLine();
     if (PaddockButton(g_text_entry_lowercase ? "abc" : "ABC", PaddockButtonKind::Plain, edit_action_width,
-                      action_height))
+                      action_height) ||
+        shortcut(ImGuiKey_GamepadL1))
         g_text_entry_lowercase = !g_text_entry_lowercase;
     ImGui::Dummy({0.0F, 4.0F});
     const auto cancel_id = ImGui::GetID("keyboard-cancel");
+    if (chat_keyboard && chat_before != std::hash<std::string_view>{}(g_text_entry_edit))
+        dkr::chat::channel(&dkr::runtime::netplay::session())
+            ->editing(std::string_view(g_text_entry_edit).find_first_not_of(" \t\r\n") != std::string_view::npos);
     ImGui::SetKeyOwner(ImGuiKey_GamepadFaceRight, cancel_id, ImGuiInputFlags_LockThisFrame);
     const bool cancel = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, cancel_id, ImGuiInputFlags_None) ||
                         ImGui::IsKeyPressed(ImGuiKey_Escape, false);
     if (PaddockButton("Cancel", PaddockButtonKind::Plain, finish_action_width, action_height) || cancel) {
+        if (g_text_entry_target == TextEntryTarget::Custom && g_text_entry_cancel) {
+            auto save_draft = std::move(g_text_entry_cancel);
+            save_draft(g_text_entry_edit);
+        }
         g_text_entry_target = TextEntryTarget::None;
         g_text_entry_accept = {};
         ImGui::CloseCurrentPopup();
     }
     ImGui::SameLine();
-    const bool can_accept = spec.allow_empty || g_text_entry_edit[0] != '\0';
+    const bool can_accept =
+        chat_keyboard ? std::string_view(g_text_entry_edit).find_first_not_of(" \t\r\n") != std::string_view::npos
+                      : spec.allow_empty || g_text_entry_edit[0] != '\0';
     ImGui::BeginDisabled(!can_accept);
-    if (PaddockButton("Apply", PaddockButtonKind::Primary, finish_action_width, action_height)) {
+    if (PaddockButton(spec.accept, PaddockButtonKind::Primary, finish_action_width, action_height) ||
+        (can_accept && !cancel && g_text_entry_target != TextEntryTarget::None && shortcut(ImGuiKey_GamepadStart))) {
         CommitTextEntry();
         g_text_entry_target = TextEntryTarget::None;
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndDisabled();
+    ImGui::PopStyleVar();
     ImGui::EndPopup();
+}
+
+// Codes deliberately exclude ambiguous characters. Keep their places on
+// the keyboard so a letter is always in the same spot, even with a pad.
+template <typename Append> void DrawLobbyKeys(bool codes, Append append, bool quick_join = false) {
+    constexpr std::string_view rows[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+    const float gap = ImGui::GetIO().DisplaySize.y < 700.F ? 5.F : 7.F;
+    const float left = ImGui::GetCursorPosX();
+    const float width = std::max(1.F, (ImGui::GetContentRegionAvail().x - gap * 9.F) / 10.F);
+    const float height = ImGui::GetIO().DisplaySize.y < 700.F ? 32.F : (quick_join ? 46.F : 42.F);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {gap, gap});
+    const auto draw_row = [&](std::string_view row) {
+        ImGui::SetCursorPosX(left + (10.F - static_cast<float>(row.size())) * (width + gap) * .5F);
+        for (std::size_t i = 0; i < row.size(); ++i) {
+            if (i)
+                ImGui::SameLine();
+            const char ch = row[i];
+            const bool allowed = !codes || std::string_view("10IO").find(ch) == std::string_view::npos;
+            const char label[2]{ch, '\0'};
+            ImGui::PushID(static_cast<int>(ch));
+            ImGui::BeginDisabled(!allowed);
+            const auto key = PaddockBeginPress("##character", {width, height});
+            auto* draw = ImGui::GetWindowDrawList();
+            const auto type = PaddockReading(18.F, true, 1.2F);
+            const bool focused = allowed && key.focused;
+            if (quick_join && allowed)
+                PaddockFill(draw, {key.min.x, key.min.y + 2.F}, {key.max.x, key.max.y + 2.F}, PaddockRound(8.F),
+                            PaddockCol(0x031623));
+            const unsigned idle = quick_join ? 0x14394D : 0x103E52;
+            PaddockFill(draw, key.min, key.max, PaddockRound(quick_join ? 8.F : 6.F),
+                        PaddockCol(focused       ? 0xA53421
+                                   : !allowed    ? 0x092739
+                                   : key.hovered ? 0x19596C
+                                                 : idle));
+            PaddockStroke(draw, key.min, key.max, PaddockRound(6.F), PaddockCol(focused ? 0xFFBF49 : 0x2D728D),
+                          focused ? 2.F : 1.F);
+            PaddockDrawRun(
+                draw, type,
+                {key.min.x + (width - PaddockMeasure(type, label)) * .5F, key.min.y + (height - type.line) * .5F},
+                PaddockCol(allowed ? 0xFFF5D8 : 0x7396A2), label, label + 1);
+            PaddockEndPress(key, 6.F, .98F);
+            if (ch == 'Q' && ImGui::IsWindowAppearing())
+                ImGui::SetItemDefaultFocus();
+            if (allowed && key.pressed)
+                append(ch);
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+    };
+    for (const auto row : rows)
+        draw_row(row);
+    if (!codes)
+        draw_row("'-_.");
+    ImGui::PopStyleVar();
+    ImGui::SetCursorPosX(left);
+}
+
+bool LobbyKeyShortcut(ImGuiKey key) {
+    if (!ImGui::IsWindowFocused() || ImGui::IsWindowAppearing())
+        return false;
+    const auto owner = ImGui::GetID("lobby-keys");
+    ImGui::SetKeyOwner(key, owner, ImGuiInputFlags_LockThisFrame);
+    return ImGui::IsKeyPressed(key, owner, ImGuiInputFlags_None);
+}
+
+bool BeginLobbyKeyboard(const char* name) {
+    const ImVec2 size = ImGui::GetMainViewport()->WorkSize;
+    const float width = std::max(1.F, std::min(680.F, size.x - 32.F));
+    ImGui::SetNextWindowSizeConstraints({width, 0.F}, {width, std::max(1.F, size.y - 32.F)});
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, {.5F, .5F});
+    return BeginPaddockModalWindow(name, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove);
+}
+
+// The Host / Quick Join keyboard edits the five boxes only. Request to join
+// remains the sole admission action, even when Start closes this popup.
+bool LobbyCodeAction(const char* label, float width, float height, bool back = false, bool done = false) {
+    const auto press = PaddockBeginPress(label, {width, height});
+    auto* draw = ImGui::GetWindowDrawList();
+    const auto text = PaddockReading(16.F, true, 1.2F);
+    const ImU32 ink = PaddockCol(done ? 0x081F2F : 0xFFF9DD);
+    const float mid = (press.min.y + press.max.y) * .5F;
+    const auto radius = PaddockRound(8.F);
+    PaddockFill(draw, {press.min.x, press.min.y + 2.F}, {press.max.x, press.max.y + 2.F}, radius,
+                PaddockCol(done ? 0xA15A15 : 0x031623));
+    PaddockFill(draw, press.min, press.max, radius,
+                PaddockCol(done            ? 0xFFC65D
+                           : press.hovered ? 0x19596C
+                           : back          ? 0x14394D
+                                           : 0x0D5773));
+    PaddockStroke(draw, press.min, press.max, radius, PaddockCol(done ? 0xFFE29A : back ? 0x37647B : 0x148BB0), 1.F);
+    if (back)
+        PaddockChevron(draw, {press.min.x + 23.F, mid}, 135.F, 11.F, ink, 1.6F);
+    PaddockDrawRun(
+        draw, text,
+        {press.min.x + (width - PaddockMeasure(text, label)) * .5F + (back ? 8.F : 0.F), mid - text.line * .5F}, ink,
+        label, PaddockLabelEnd(label));
+    PaddockEndPress(press, 8.F);
+    return press.pressed;
 }
 
 void DrawOnlineCodeKeyboard() {
     constexpr const char* kPopupName = "ENTER QUICK JOIN CODE";
-    constexpr std::string_view kCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    constexpr int kColumns = 8;
 
     if (g_online_code_keyboard_pending) {
         ImGui::OpenPopup(kPopupName);
@@ -4809,16 +5184,30 @@ void DrawOnlineCodeKeyboard() {
 
     const ImVec2 display_size = ImGui::GetIO().DisplaySize;
     const bool compact_keyboard = display_size.y < 700.0F;
-    ImGui::SetNextWindowSize({std::min(700.0F, std::max(display_size.x - 32.0F, 1.0F)),
-                              std::min(640.0F, std::max(display_size.y - 32.0F, 1.0F))},
-                             ImGuiCond_Appearing);
-    if (!BeginPaddedModal(kPopupName, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
+    const auto* viewport = ImGui::GetMainViewport();
+    const float padding = compact_keyboard ? 14.F : 28.F;
+    const float width = std::max(1.F, std::min(680.F, viewport->WorkSize.x - 32.F));
+    ImGui::SetNextWindowSizeConstraints({width, 0.F}, {width, std::max(1.F, viewport->WorkSize.y - 32.F)});
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, {.5F, .5F});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {padding, padding});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18.F);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.F);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, PaddockRgb(0x0C3046));
+    ImGui::PushStyleColor(ImGuiCol_Border, PaddockRgb(0x3494AC));
+    const bool opened =
+        ImGui::BeginPopupModal(kPopupName, nullptr,
+                               ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+    if (!opened) {
         if (!ImGui::IsPopupOpen(kPopupName)) {
             g_online_code_keyboard_visible.store(false, std::memory_order_release);
         }
         return;
     }
 
+    g_paddock_modal_frame = ImGui::GetFrameCount();
     g_online_code_keyboard_visible.store(true, std::memory_order_release);
     if (g_online_code_keyboard_cancel_requested.exchange(false, std::memory_order_acq_rel)) {
         ImGui::CloseCurrentPopup();
@@ -4827,74 +5216,49 @@ void DrawOnlineCodeKeyboard() {
         return;
     }
 
-    PushHeadingFont();
-    ImGui::TextUnformatted("ENTER QUICK JOIN CODE");
-    PopHeadingFont();
-    ImGui::TextWrapped("D-pad to select. A to enter.");
-    ImGui::Dummy({0.0F, 8.0F});
-
+    const float gap = compact_keyboard ? 8.F : 18.F;
+    const float left = ImGui::GetCursorPosX();
+    const float inner = ImGui::GetContentRegionAvail().x;
+    const float height = compact_keyboard ? 34.F : 42.F;
+    const auto origin = ImGui::GetCursorScreenPos();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {6.F, gap});
+    PaddockText(PaddockSign(30.F, 1.F), PaddockRgb(0xFFF0C2), "LOBBY CODE", std::max(1.F, inner - 56.F));
+    for (int i = 0; i < 2; ++i)
+        PaddockChecker(ImGui::GetWindowDrawList(), {origin.x + inner - 48.F, origin.y + 9.F + i * 6.F}, 8, 6.F,
+                       i ? 0xFFBF50 : 0x0C3046, i ? 0x0C3046 : 0xFFBF50);
     ImGui::SetNextItemWidth(-1.0F);
     {
-        const ControlFontScope scope;
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {12.F, std::max(1.F, (height - ImGui::GetFontSize()) * .5F)});
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.F);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.F);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, PaddockRgb(0x061F2E));
+        ImGui::PushStyleColor(ImGuiCol_Border, PaddockRgb(0x3B657A));
         ImGui::InputTextWithHint(
-            "##quick-join-code-entry", "FIVE CHARACTERS", g_online_code_entry, sizeof(g_online_code_entry),
+            "##quick-join-code-entry", "Five characters", g_online_code_entry, sizeof(g_online_code_entry),
             ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_CallbackCharFilter, FilterOnlineCodeCharacter);
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar(3);
     }
-    ImGui::Dummy({0.0F, 8.0F});
-
-    const float spacing = 8.0F;
-    const float keyboard_width = ImGui::GetContentRegionAvail().x;
-    const float key_width =
-        std::max((keyboard_width - spacing * static_cast<float>(kColumns - 1)) / static_cast<float>(kColumns), 1.0F);
-    const float key_height = compact_keyboard ? 34.0F : 44.0F;
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing, spacing});
-    bool first_key = true;
-    for (std::size_t index = 0U; index < kCodeAlphabet.size(); ++index) {
-        char label[2]{kCodeAlphabet[index], '\0'};
-        if (ImGui::Button(label, {key_width, key_height})) {
-            AppendOnlineCodeCharacter(kCodeAlphabet[index]);
-        }
-        if (first_key && ImGui::IsWindowAppearing()) {
-            ImGui::SetItemDefaultFocus();
-            first_key = false;
-        }
-        if ((index + 1U) % static_cast<std::size_t>(kColumns) != 0U) {
-            ImGui::SameLine();
-        }
-    }
-    ImGui::PopStyleVar();
-
-    ImGui::Dummy({0.0F, 8.0F});
-    constexpr const char* backspace_label = "BACKSPACE";
-    constexpr const char* clear_label = "CLEAR";
-    constexpr const char* cancel_label = "CANCEL";
-    constexpr const char* accept_label = "USE CODE";
-    const float action_spacing = ImGui::GetStyle().ItemSpacing.x;
-    const float action_width = std::max((ImGui::GetContentRegionAvail().x - action_spacing * 3.0F) * 0.25F, 1.0F);
-    const float action_height = compact_keyboard ? 38.0F : 44.0F;
-    if (ImGui::Button(backspace_label, {action_width, action_height})) {
+    DrawLobbyKeys(true, AppendOnlineCodeCharacter, true);
+    const float erase = std::min(inner, 200.F);
+    ImGui::SetCursorPosX(left + inner - erase);
+    if (LobbyCodeAction("Delete", erase, height) || LobbyKeyShortcut(ImGuiKey_GamepadFaceLeft))
         BackspaceOnlineCodeCharacter();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(clear_label, {action_width, action_height})) {
+    if (LobbyKeyShortcut(ImGuiKey_GamepadFaceUp))
         g_online_code_entry[0] = '\0';
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(cancel_label, {action_width, action_height})) {
+    const bool cancel = LobbyCodeAction("Back", 95.F, height, true) || LobbyKeyShortcut(ImGuiKey_GamepadFaceRight) ||
+                        ImGui::IsKeyPressed(ImGuiKey_Escape);
+    ImGui::SameLine(left + inner - 70.F);
+    const bool done = LobbyCodeAction("Done", 70.F, height, false, true) || LobbyKeyShortcut(ImGuiKey_GamepadStart);
+    ImGui::PopStyleVar();
+    if (done || cancel) {
+        if (!cancel) {
+            static_assert(sizeof(g_online_invite) >= sizeof(g_online_code_entry));
+            std::memcpy(g_online_invite, g_online_code_entry, std::strlen(g_online_code_entry) + 1U);
+        }
         ImGui::CloseCurrentPopup();
         g_online_code_keyboard_visible.store(false, std::memory_order_release);
     }
-    ImGui::SameLine();
-    const bool complete = dkr::runtime::netplay::valid_quick_join_code(g_online_code_entry);
-    ImGui::BeginDisabled(!complete);
-    ImGui::PushStyleColor(ImGuiCol_Button, kRaceRed);
-    if (ImGui::Button(accept_label, {action_width, action_height})) {
-        SetOnlineInvite(g_online_code_entry);
-        ImGui::CloseCurrentPopup();
-        g_online_code_keyboard_visible.store(false, std::memory_order_release);
-    }
-    ImGui::PopStyleColor();
-    ImGui::EndDisabled();
     ImGui::EndPopup();
 }
 
@@ -4934,8 +5298,6 @@ void PasteFriendCodeFromClipboard() {
 
 void DrawFriendCodeKeyboard() {
     constexpr const char* kPopupName = "ADD A DKR-R FRIEND";
-    constexpr std::string_view kAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    constexpr int kColumns = 8;
     if (g_friend_code_keyboard_pending) {
         if (g_friend_code_entry[0] == '\0') {
             std::memcpy(g_friend_code_entry, "DKR-", 5U);
@@ -4943,66 +5305,53 @@ void DrawFriendCodeKeyboard() {
         ImGui::OpenPopup(kPopupName);
         g_friend_code_keyboard_pending = false;
     }
-    const ImVec2 display = ImGui::GetIO().DisplaySize;
-    ImGui::SetNextWindowSize(
-        {std::min(760.0F, std::max(display.x - 32.0F, 1.0F)), std::min(690.0F, std::max(display.y - 32.0F, 1.0F))},
-        ImGuiCond_Appearing);
-    if (!BeginPaddedModal(kPopupName, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
+    if (!BeginLobbyKeyboard(kPopupName)) {
         return;
     }
-    PushHeadingFont();
-    ImGui::TextUnformatted("ADD A DKR-R FRIEND");
-    PopHeadingFont();
-    ImGui::TextWrapped("Enter the 8 characters of the Friend Code. The DKR- prefix is added automatically.");
+    PaddockText(
+        PaddockReading(16.F), PaddockRgb(0xFFF5D8),
+        dkr::localisation::source("Enter the 8 characters of the Friend Code. The DKR- prefix is added automatically."),
+        ImGui::GetContentRegionAvail().x);
     ImGui::SetNextItemWidth(-1.0F);
     {
         const ControlFontScope scope;
         ImGui::InputText("##friend-code", g_friend_code_entry, sizeof(g_friend_code_entry),
                          ImGuiInputTextFlags_CharsUppercase);
     }
-    const float spacing = 8.0F;
-    const float key_width =
-        std::max((ImGui::GetContentRegionAvail().x - spacing * (kColumns - 1)) / static_cast<float>(kColumns), 1.0F);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing, spacing});
-    for (std::size_t index = 0U; index < kAlphabet.size(); ++index) {
-        char label[2]{kAlphabet[index], '\0'};
-        if (ImGui::Button(label, {key_width, 42.0F})) {
-            const std::size_t length = std::strlen(g_friend_code_entry);
-            const bool short_entry = std::string_view(g_friend_code_entry).starts_with("DKR-");
-            if (length + 1U < sizeof(g_friend_code_entry) && (!short_entry || length < 12U)) {
-                g_friend_code_entry[length] = kAlphabet[index];
-                g_friend_code_entry[length + 1U] = '\0';
-            }
+    ImGui::Dummy({0.F, 6.F});
+    DrawLobbyKeys(true, [](char ch) {
+        const std::size_t length = std::strlen(g_friend_code_entry);
+        const bool short_entry = std::string_view(g_friend_code_entry).starts_with("DKR-");
+        if (length + 1U < sizeof(g_friend_code_entry) && (!short_entry || length < 12U)) {
+            g_friend_code_entry[length] = ch;
+            g_friend_code_entry[length + 1U] = '\0';
         }
-        if (index == 0U && ImGui::IsWindowAppearing()) {
-            ImGui::SetItemDefaultFocus();
-        }
-        if ((index + 1U) % kColumns != 0U)
-            ImGui::SameLine();
-    }
-    ImGui::PopStyleVar();
+    });
     ImGui::Dummy({0.0F, 6.0F});
     const float action_gap = ImGui::GetStyle().ItemSpacing.x;
     const float action_width = std::max((ImGui::GetContentRegionAvail().x - action_gap * 3.0F) * 0.25F, 1.0F);
-    if (ImGui::Button("PASTE", {action_width, 42.0F})) {
+    if (PaddockButton("PASTE", PaddockButtonKind::Plain, action_width)) {
         PasteFriendCodeFromClipboard();
     }
     ImGui::SameLine();
-    if (ImGui::Button("BACKSPACE", {action_width, 42.0F})) {
+    if (PaddockButton("BACKSPACE", PaddockButtonKind::Plain, action_width) ||
+        LobbyKeyShortcut(ImGuiKey_GamepadFaceLeft)) {
         const std::size_t length = std::strlen(g_friend_code_entry);
         const std::size_t minimum = std::string_view(g_friend_code_entry).starts_with("DKR-") ? 4U : 0U;
         if (length > minimum)
             g_friend_code_entry[length - 1U] = '\0';
     }
     ImGui::SameLine();
-    if (ImGui::Button("CANCEL", {action_width, 42.0F})) {
+    if (PaddockButton("CANCEL", PaddockButtonKind::Plain, action_width) ||
+        LobbyKeyShortcut(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
     }
     ImGui::SameLine();
     const bool valid = dkr::runtime::netplay::valid_friend_code(g_friend_code_entry);
     ImGui::BeginDisabled(!valid);
-    ImGui::PushStyleColor(ImGuiCol_Button, kRaceRed);
-    if (ImGui::Button("SEND REQUEST", {action_width, 42.0F})) {
+    if (PaddockButton("SEND REQUEST", PaddockButtonKind::Confirm, action_width) && valid) {
         std::string error;
         if (dkr::runtime::netplay::friend_service().submit_friend_code(g_friend_code_entry, error)) {
             g_friend_code_entry[0] = '\0';
@@ -5012,7 +5361,6 @@ void DrawFriendCodeKeyboard() {
             g_online_action_status = error;
         }
     }
-    ImGui::PopStyleColor();
     ImGui::EndDisabled();
     ImGui::EndPopup();
 }
@@ -5033,8 +5381,6 @@ void AppendFriendSearchCharacter(char character) {
 
 void DrawFriendSearchKeyboard() {
     constexpr const char* kPopupName = "SEARCH DKR-R FRIENDS";
-    constexpr std::string_view kAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.'";
-    constexpr int kColumns = 8;
 
     if (g_friend_search_keyboard_pending) {
         ImGui::OpenPopup(kPopupName);
@@ -5043,19 +5389,11 @@ void DrawFriendSearchKeyboard() {
 
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const bool compact = display.y < 700.0F;
-    ImGui::SetNextWindowSize(
-        {std::min(760.0F, std::max(display.x - 32.0F, 1.0F)), std::min(690.0F, std::max(display.y - 32.0F, 1.0F))},
-        ImGuiCond_Appearing);
-    if (!BeginPaddedModal(kPopupName, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
+    if (!BeginLobbyKeyboard(kPopupName)) {
         return;
     }
-
-    PushHeadingFont();
-    ImGui::TextUnformatted("SEARCH DKR-R FRIENDS");
-    PopHeadingFont();
-    ImGui::TextWrapped("Use the D-pad and A button to enter a racer's name or nickname. "
-                       "Every letter and number is available; spaces and common name "
-                       "characters are included too.");
+    PaddockText(PaddockReading(16.F), PaddockRgb(0xFFF5D8),
+                dkr::localisation::source("Find a racer by name or nickname."), ImGui::GetContentRegionAvail().x);
     ImGui::Dummy({0.0F, 8.0F});
     ImGui::SetNextItemWidth(-1.0F);
     {
@@ -5065,25 +5403,7 @@ void DrawFriendSearchKeyboard() {
     }
     ImGui::Dummy({0.0F, 8.0F});
 
-    const float spacing = 8.0F;
-    const float key_width = std::max((ImGui::GetContentRegionAvail().x - spacing * static_cast<float>(kColumns - 1)) /
-                                         static_cast<float>(kColumns),
-                                     1.0F);
-    const float key_height = compact ? 34.0F : 42.0F;
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing, spacing});
-    for (std::size_t index = 0U; index < kAlphabet.size(); ++index) {
-        char label[2]{kAlphabet[index], '\0'};
-        if (ImGui::Button(label, {key_width, key_height})) {
-            AppendFriendSearchCharacter(kAlphabet[index]);
-        }
-        if (index == 0U && ImGui::IsWindowAppearing()) {
-            ImGui::SetItemDefaultFocus();
-        }
-        if ((index + 1U) % static_cast<std::size_t>(kColumns) != 0U) {
-            ImGui::SameLine();
-        }
-    }
-    ImGui::PopStyleVar();
+    DrawLobbyKeys(false, AppendFriendSearchCharacter);
 
     ImGui::Dummy({0.0F, 8.0F});
     constexpr const char* space_label = "SPACE";
@@ -5094,31 +5414,35 @@ void DrawFriendSearchKeyboard() {
     const float action_gap = ImGui::GetStyle().ItemSpacing.x;
     const float action_width = std::max((ImGui::GetContentRegionAvail().x - action_gap * 4.0F) * 0.20F, 1.0F);
     const float action_height = compact ? 38.0F : 44.0F;
-    if (ImGui::Button(space_label, {action_width, action_height})) {
+    if (PaddockButton(space_label, PaddockButtonKind::Plain, action_width, action_height) ||
+        LobbyKeyShortcut(ImGuiKey_GamepadFaceUp)) {
         AppendFriendSearchCharacter(' ');
     }
     ImGui::SameLine();
-    if (ImGui::Button(backspace_label, {action_width, action_height})) {
+    if (PaddockButton(backspace_label, PaddockButtonKind::Plain, action_width, action_height) ||
+        LobbyKeyShortcut(ImGuiKey_GamepadFaceLeft)) {
         const std::size_t length = std::strlen(g_friend_search_edit);
         if (length > 0U)
             g_friend_search_edit[length - 1U] = '\0';
     }
     ImGui::SameLine();
-    if (ImGui::Button(clear_label, {action_width, action_height})) {
+    if (PaddockButton(clear_label, PaddockButtonKind::Plain, action_width, action_height)) {
         g_friend_search_edit[0] = '\0';
     }
     ImGui::SameLine();
-    if (ImGui::Button(cancel_label, {action_width, action_height})) {
+    const bool cancel = PaddockButton(cancel_label, PaddockButtonKind::Plain, action_width, action_height) ||
+                        LobbyKeyShortcut(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape);
+    if (cancel) {
         ImGui::CloseCurrentPopup();
     }
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button, kRaceRed);
-    if (ImGui::Button(search_label, {action_width, action_height})) {
+    if ((PaddockButton(search_label, PaddockButtonKind::Confirm, action_width, action_height) ||
+         LobbyKeyShortcut(ImGuiKey_GamepadStart)) &&
+        !cancel) {
         std::memcpy(g_friend_search, g_friend_search_edit, sizeof(g_friend_search));
         g_friend_search[sizeof(g_friend_search) - 1U] = '\0';
         ImGui::CloseCurrentPopup();
     }
-    ImGui::PopStyleColor();
     ImGui::EndPopup();
 }
 
@@ -5176,6 +5500,27 @@ void UpdateFriendPresenceNotification() {
     const auto snapshot = dkr::runtime::netplay::friend_service().snapshot();
     const auto& racers = snapshot->friends;
     const auto now = std::chrono::steady_clock::now();
+    // Only announce transitions for invitations we actually saw pending.
+    // Never replay old acceptances from an initial account snapshot.
+    using InviteStatus = dkr::runtime::netplay::FriendLobbyInviteStatus;
+    using InviteKey = std::pair<std::uint64_t, std::string>;
+    static std::set<InviteKey> pending_invitations;
+    std::set<InviteKey> waiting;
+    for (const auto& invite : snapshot->outgoing_lobby_invites) {
+        if (!invite.invite_id || invite.incoming)
+            continue;
+        const auto friend_row = std::find_if(
+            racers.begin(), racers.end(), [&](const auto& racer) { return racer.identity == invite.friend_identity; });
+        if (friend_row == racers.end() || friend_row->blocked)
+            continue;
+        const InviteKey key{invite.invite_id, invite.friend_identity};
+        if (invite.status == InviteStatus::Sent || invite.status == InviteStatus::Delivered)
+            waiting.insert(key);
+        if (invite.status == InviteStatus::Accepted && pending_invitations.erase(key) && g_friend_online_notifications)
+            g_online_notifications.push(dkr::runtime::ui_notifications::Kind::LobbyInvite, "INVITATION ACCEPTED",
+                                        FriendDisplayLabel(*friend_row) + " accepted your invitation.", now);
+    }
+    pending_invitations.swap(waiting);
     std::set<std::string> current;
     for (const auto& racer : racers) {
         if (racer.blocked)
@@ -5818,24 +6163,23 @@ void DrawOnlineFailureModal() {
     }
 
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const ImVec2 size{std::clamp(display.x * 0.72F, 500.0F, 880.0F), std::clamp(display.y * 0.68F, 360.0F, 650.0F)};
+    const PaddockFlatScope paddock;
+    const bool details = g_online_failure_modal.has_magic_code_details ||
+                         dkr::runtime::netplay::session().presentation_view().compatibility_sync_offer.has_value();
+    const ImVec2 size{std::min(display.x - 32.F, 700.F), std::min(display.y - 40.F, details ? 570.F : 400.F)};
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
-    if (!BeginPaddedModal(kPopupName)) {
+    if (!BeginPaddockModalWindow(kPopupName, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
         g_online_failure_modal_active = false;
         return;
     }
     g_online_failure_modal_active = true;
 
-    if (g_font_title != nullptr)
-        ImGui::PushFont(g_font_title);
-    ImGui::TextColored(kRaceRed, "SESSION ENDED");
-    if (g_font_title != nullptr)
-        ImGui::PopFont();
+    PaddockHeading("Session ended", 23.F, 0xFFF0C2, ImGui::GetContentRegionAvail().x, 1.2F);
     ImGui::Dummy({0.0F, 4.0F});
 
     const float footer_height = 58.0F;
-    if (BeginPaddedChild("##online-failure-help", {0.0F, -(footer_height + ImGui::GetStyle().ItemSpacing.y)}, false,
-                         ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, PaddockRgb(0x082536));
+    if (BeginPaddedChild("##online-failure-help", {0.0F, -(footer_height + ImGui::GetStyle().ItemSpacing.y)}, true)) {
         ImGui::PushTextWrapPos(0.0F);
         ImGui::TextWrapped("%s", OnlineFailureSummary(g_online_failure_modal.code));
         DrawTechnicalDetails(OnlineTextForDisplay(g_online_failure_modal_message));
@@ -5853,6 +6197,7 @@ void DrawOnlineFailureModal() {
         ImGui::PopTextWrapPos();
     }
     ImGui::EndChild();
+    ImGui::PopStyleColor();
 
     const auto session_view = dkr::runtime::netplay::session().presentation_view();
     if (session_view.compatibility_sync_offer.has_value()) {
@@ -6023,6 +6368,130 @@ void DrawMipmapLoadingModal() {
     dkr::runtime::ui::draw_mipmap_loading_modal();
 }
 
+// Transient device and background-work notices stay in the middle band on
+// the right. Social actions, achievements and the race HUD use the corners.
+std::string TakeLobbyHostChange() {
+    namespace links = dkr::runtime::netplay::links;
+    static links::Id room = 0, serial = 0;
+    auto& session = dkr::runtime::netplay::session();
+    if (!session.active()) {
+        room = serial = 0;
+        return {};
+    }
+    auto hub = dkr::runtime::spectators::party_link(&session);
+    if (!hub)
+        return {};
+    std::unique_lock lock(hub->mutex, std::try_to_lock);
+    if (!lock || !hub->enabled || !hub->links.finished || hub->links.handover.phase() != links::Phase::Committed)
+        return {};
+    const auto& committed = hub->links.handover.proposal();
+    if (!committed || (room == committed->before.room && serial == committed->serial))
+        return {};
+    room = committed->before.room;
+    serial = committed->serial;
+    if (committed->successor == hub->local)
+        return "You are now hosting.";
+    const auto roster = hub->party.snapshot();
+    for (const auto& member : roster.members)
+        if (member.id == committed->successor)
+            return member.name + " is hosting.";
+    return "The transfer is complete.";
+}
+void DrawRaceStatusNotice(bool menu) {
+    static double next_sample = 0., until = 0.;
+    static int last_frame = -2;
+    static std::uint64_t pack_generation = 0;
+    static std::vector<std::pair<std::string, std::size_t>> packs;
+    static std::array<bool, 4> connected{};
+    static bool syncing = false, sending = false, device_notice = false;
+    static const char* title = nullptr;
+    static std::string detail;
+    const double now = ImGui::GetTime();
+    const int frame = ImGui::GetFrameCount();
+    const bool reset = last_frame + 1 != frame;
+    last_frame = frame;
+    if (reset || now >= next_sample) {
+        next_sample = now + .5;
+        std::string lost;
+        for (std::size_t i = 0; i < connected.size(); ++i) {
+            const auto device = dkr::runtime::platform::player_controller_status(i);
+            if (connected[i] && !device.connected) {
+                if (!lost.empty())
+                    lost += ", ";
+                lost += "P" + std::to_string(i + 1);
+            }
+            connected[i] = device.connected;
+        }
+        bool packs_changed = false;
+        const auto generation = dkr::runtime::texture_packs::generation();
+        if (reset || generation != pack_generation) {
+            decltype(packs) enabled;
+            for (const auto& pack : dkr::runtime::texture_packs::snapshot(true))
+                if (pack.enabled)
+                    enabled.emplace_back(pack.id, pack.priority);
+            packs_changed = packs != enabled;
+            packs = std::move(enabled);
+            pack_generation = generation;
+        }
+        const auto cloud = dkr::store::service().view();
+        const bool sync = cloud->cloud_sync == dkr::cloud_saves::SyncStatus::Syncing;
+        const bool report = dkr::crash_reports::view().sending;
+        if (const auto host = menu ? std::string{} : TakeLobbyHostChange(); !host.empty()) {
+            title = "HOST CHANGED";
+            detail = host;
+            until = now + 4.;
+        } else if (reset) {
+            title = nullptr;
+        } else if (!lost.empty()) {
+            title = "CONTROLLER DISCONNECTED";
+            detail = "Reconnect " + lost + " or choose another device in Controls.";
+            until = now + 5.;
+        } else if (packs_changed) {
+            title = "TEXTURE PACKS";
+            detail = packs.empty() ? "Original textures" : std::to_string(packs.size()) + " enabled";
+            until = now + 3.;
+        } else if (sync && !syncing) {
+            title = "CLOUD SAVES";
+            detail = "Syncing saves...";
+            until = now + 2.;
+        } else if (report && !sending) {
+            title = "CRASH REPORT";
+            detail = "Sending report...";
+            until = now + 2.;
+        } else if ((syncing && !sync && detail == "Syncing saves...") ||
+                   (sending && !report && detail == "Sending report...")) {
+            title = nullptr;
+        }
+        device_notice = title && std::string_view(title) == "CONTROLLER DISCONNECTED";
+        syncing = sync;
+        sending = report;
+    }
+    if ((menu && !device_notice) || !title || now >= until)
+        return;
+    const auto* vp = ImGui::GetMainViewport();
+    const float width = std::max(1.F, std::min(350.F, vp->WorkSize.x - 40.F));
+    ImGui::SetNextWindowPos({vp->WorkPos.x + vp->WorkSize.x - 20.F, vp->WorkPos.y + vp->WorkSize.y * .50F},
+                            ImGuiCond_Always, {1.F, .5F});
+    ImGui::SetNextWindowSize({width, 0.F});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.F);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {16.F, 12.F});
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, PaddockRgb(0x0A202D, 238));
+    if (ImGui::Begin("##race-status", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                         (menu ? 0 : ImGuiWindowFlags_NoInputs) | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoFocusOnAppearing)) {
+        PaddockText(PaddockReading(13.F, true), PaddockRgb(0x81E5CF), title, width - 32.F);
+        PaddockText(PaddockReading(15.F, true), PaddockRgb(0xFFF6DA), detail, width - 32.F);
+        if (menu && device_notice && PaddockButton("Controls", PaddockButtonKind::Settings)) {
+            g_page_navigation_request = kPageControls;
+            until = 0.;
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+}
+
 void DrawOnlineWaitingNotification(const dkr::runtime::netplay::SessionView& view) {
     using dkr::runtime::netplay::LaunchStage;
     const auto runtime_reason = dkr::runtime::netplay::online_wait_reason();
@@ -6095,7 +6564,7 @@ void DrawOnlineWaitingNotification(const dkr::runtime::netplay::SessionView& vie
     reason = shown_reason;
 
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const float width = std::min(std::clamp(display.x * 0.46F, 360.0F, 680.0F), std::max(280.0F, display.x - 32.0F));
+    const float width = std::max(1.F, std::min(display.x - 32.F, ImGui::CalcTextSize(reason).x + 84.F));
     ImGui::SetNextWindowPos({display.x * 0.5F, display.y - 28.0F}, ImGuiCond_Always, {0.5F, 1.0F});
     ImGui::SetNextWindowSize({width, 0.0F}, ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.95F);
@@ -6114,14 +6583,9 @@ void DrawOnlineWaitingNotification(const dkr::runtime::netplay::SessionView& vie
         draw->PathStroke(ImGui::ColorConvertFloat4ToU32(kWarm), false, 3.0F);
         ImGui::Dummy({24.0F, 1.0F});
         ImGui::SameLine();
-        ImGui::BeginGroup();
-        ImGui::PushStyleColor(ImGuiCol_Text, kWarm);
-        ImGui::TextUnformatted("WAITING FOR RACERS");
-        ImGui::PopStyleColor();
-        ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+        ImGui::PushStyleColor(ImGuiCol_Text, PaddockRgb(0xFFF6DA));
         ImGui::TextWrapped("%s", reason);
         ImGui::PopStyleColor();
-        ImGui::EndGroup();
     }
     ImGui::End();
     ImGui::PopStyleColor(2);
@@ -6179,54 +6643,63 @@ void DrawSavingProgress() {
                    caption.data(), caption.data() + caption.size());
 }
 
-void DrawOnlineNotification() {
-    DrawInviteUi();
+void DrawCommunityNotification(float& occupied);
+void DrawOnlineNotification(bool example = false, bool community = false) {
+    float occupied = 0.F;
+    DrawInviteUi(occupied, example);
+    if (community && !example)
+        DrawCommunityNotification(occupied);
     const auto now = std::chrono::steady_clock::now();
-    const auto* notification = g_online_notifications.current(now);
-    if (notification == nullptr)
-        return;
-    const float alpha = dkr::runtime::ui_notifications::Queue::alpha(*notification, now);
+    std::optional<dkr::runtime::ui_notifications::Queue> sample;
+    if (example) {
+        sample.emplace();
+        const auto at = now - std::chrono::seconds(1);
+        sample->push(dkr::runtime::ui_notifications::Kind::FriendOnline, "FRIEND ONLINE", "Blue Skies", at);
+        sample->push(dkr::runtime::ui_notifications::Kind::FriendOnline, "FRIEND ONLINE", "Acorn", at);
+    }
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const float width = std::clamp(display.x * 0.30F, 300.0F, 460.0F);
+    const float width = std::min(std::max(1.F, display.x - 36.F), std::clamp(display.x * .30F, 330.F, 430.F));
     const int position = std::clamp(g_friend_online_notification_position, 0, 3);
-    const float stack_offset = OverlayStackOffset(position, true, true);
-    constexpr float margin = 18.0F;
-    ImVec2 at{margin, margin + stack_offset};
-    ImVec2 pivot{0.0F, 0.0F};
-    if (position == 1 || position == 3) {
-        at.x = display.x - margin;
-        pivot.x = 1.0F;
+    constexpr std::array names{"##dkr-r-online-notification", "##dkr-r-online-second", "##dkr-r-online-third"};
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        const float stack_offset = OverlayStackOffset(position, true, true) + occupied;
+        if (stack_offset + 150.F > display.y)
+            break;
+        const auto* notification = (sample ? *sample : g_online_notifications).row(index, now);
+        if (notification == nullptr)
+            break;
+        const float alpha = dkr::runtime::ui_notifications::Queue::alpha(*notification, now);
+        constexpr float margin = 18.0F;
+        ImVec2 at{margin, margin + stack_offset};
+        ImVec2 pivot{0.0F, 0.0F};
+        if (position == 1 || position == 3) {
+            at.x = display.x - margin;
+            pivot.x = 1.0F;
+        }
+        if (position >= 2) {
+            at.y = display.y - margin - stack_offset;
+            pivot.y = 1.0F;
+        }
+        ImGui::SetNextWindowPos(at, ImGuiCond_Always, pivot);
+        ImGui::SetNextWindowSize({width, 0.0F}, ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.94F * alpha);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0F);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {17.F, 12.F});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.F);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, PaddockRgb(0x0A202D, 244));
+        ImGui::PushStyleColor(ImGuiCol_Border, kAccent);
+        if (ImGui::Begin(names[index], nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs |
+                             ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings)) {
+            PaddockText(PaddockSign(18.F, 1.16F), PaddockRgb(0xFFD075), notification->title, width - 34.F);
+            PaddockText(PaddockReading(16.F, true, 1.2F), PaddockRgb(0xEFFBFF), notification->message, width - 34.F);
+        }
+        occupied += std::max(ImGui::GetWindowHeight(), ImGui::GetCursorPosY() + 14.F) + 10.F;
+        ImGui::End();
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar(4);
     }
-    if (position >= 2) {
-        at.y = display.y - margin - stack_offset;
-        pivot.y = 1.0F;
-    }
-    ImGui::SetNextWindowPos(at, ImGuiCond_Always, pivot);
-    ImGui::SetNextWindowSize({width, 0.0F}, ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.94F * alpha);
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0F);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {18.0F, 14.0F});
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, {0.025F, 0.12F, 0.12F, 0.96F});
-    ImGui::PushStyleColor(ImGuiCol_Border, kAccent);
-    if (ImGui::Begin("##dkr-r-online-notification", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs |
-                         ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings)) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kWarm);
-        if (g_font_title != nullptr)
-            ImGui::PushFont(g_font_title);
-        ImGui::TextUnformatted(notification->title.c_str());
-        if (g_font_title != nullptr)
-            ImGui::PopFont();
-        ImGui::PopStyleColor();
-        ImGui::Dummy({0.0F, 4.0F});
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width - 36.0F);
-        ImGui::TextWrapped("%s", notification->message.c_str());
-        ImGui::PopTextWrapPos();
-    }
-    ImGui::End();
-    ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(3);
 }
 
 void DrawTexturePackRemovalModal() {
@@ -6402,6 +6875,7 @@ bool DrawTexturePackManagementModal(const std::vector<dkr::runtime::texture_pack
 #include "library_ui/header_layout.inl"
 void DrawToolIntro(std::string_view, float);
 void DrawInstalledAnalogueSettings(const dkr::mods::code::LibraryItem&);
+void LibraryCancelAnalogueCapture();
 void DrawSessionAnalogueCard(float);
 #include "runtime_code_mods_ui.inl"
 bool StoreVehiclesBusy();
@@ -6410,6 +6884,7 @@ void StoreRefreshVehicles();
 dkr::store::Json StoreVehicleInventory();
 void OpenModLibrary(int);
 #include "mod_store_ui.inl"
+#include "library_ui/installed_covers.inl"
 #include "vehicle_ui.inl"
 #include "vehicle_store_ui.inl"
 #include "mods/sdk2_tools_ui.inl"
@@ -6519,8 +6994,8 @@ void DrawMagicCodeGrid(float width, bool diagnostics, int enter_index) {
     }
     if (cards.empty())
         return;
-    constexpr float kGap = 18.0F;
-    const int fit = std::max(static_cast<int>((width + kGap) / (260.0F + kGap)), 1);
+    constexpr float kGap = 12.0F;
+    const int fit = width >= 650.F ? 2 : 1;
     const int columns = std::min(fit, static_cast<int>(cards.size()));
     const float card_width = std::floor((width - kGap * (columns - 1)) / columns);
     const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -6586,9 +7061,8 @@ void DrawMagicCodesSection(float width, bool lobby_active) {
                     "Leave the lobby to change Magic Codes. Pending offline actions stay queued.", width);
         PaddockGap(13.0F);
     }
-    PaddockGap(8.0F);
     ImGui::BeginDisabled(lobby_active);
-    PaddockGap(24.0F);
+    PaddockGap(8.0F);
     {
         PaddockEnter enter(4);
         PaddockSeparatorText("RACE MODIFIERS", width);
@@ -7059,13 +7533,45 @@ void DrawTrackLabTrack(const dkr::runtime::custom_tracks::Track& track, float wi
 
 // Track Lab: author tools for .dkrmap tracks read in place from a working
 // folder. Arming a track sends every race the player starts to it.
-void DrawTrackLabSection(float width, bool locked, const std::vector<dkr::runtime::custom_tracks::Track>& tracks) {
+void DrawTrackLabSection(float width, bool locked, const std::vector<dkr::runtime::custom_tracks::Track>& tracks,
+                         bool launcher) {
     namespace tracks_ns = dkr::runtime::custom_tracks;
     const std::filesystem::path working = tracks_ns::working_directory();
     const std::string armed = tracks_ns::armed_track_id();
     const bool in_game = g_overlay_visible.load(std::memory_order_acquire);
     const bool picking = DialogJobRunning();
     const bool lab_locked = locked || picking;
+    if (launcher && !in_game) {
+        auto& service = dkr::store::service();
+        service.refresh_track_lab_access();
+        {
+            PaddockGap(14.0F);
+            DrawTaskCard(width, false, [&](float inner) {
+                DrawTaskHeading("Workspace", inner);
+                DrawTaskParagraph("Create and test tracks offline. Sign in with Discord to send a private mod request.",
+                                  inner);
+                ImGui::BeginDisabled(lab_locked);
+                const bool side = inner >= 420.F;
+                const float action = side ? (inner - 10.F) * .5F : inner;
+                const bool tour = PaddockButton("Guided first lap", PaddockButtonKind::Plain, action);
+                if (side)
+                    ImGui::SameLine(0.F, 10.F);
+                const bool open = PaddockButton("OPEN STUDIO", PaddockButtonKind::Confirm, action);
+                const bool local = dkr::store::track_lab_access(*service.view()) &&
+                                   PaddockButton("Open local projects", PaddockButtonKind::Plain, inner);
+                ImGui::EndDisabled();
+                if ((open || tour) && !lab_locked) {
+                    const auto fresh = service.view();
+                    if (dkr::store::track_lab_access(*fresh))
+                        dkr::track_lab::enter(g_config_directory, fresh->lab.account, fresh->lab.session, tour);
+                    else
+                        dkr::track_lab::enter(g_config_directory, "@local", 0, tour);
+                }
+                if (local && !lab_locked)
+                    dkr::track_lab::enter(g_config_directory, "@local", 0, false);
+            });
+        }
+    }
     std::vector<const tracks_ns::Track*> watched;
     for (const auto& track : tracks) {
         if (IsWorkingFolderTrack(track, working))
@@ -7418,21 +7924,44 @@ void DrawModsLibrarySection(float width, const dkr::mods::ModLibraryView& mods, 
     const bool locked = mods_locked || mods.busy || g_vehicle_library.view()->busy;
     const std::size_t track_count = g_library_controls_check ? 8 : g_mod_browsers[0].all.size() + dkr_tracks.size();
     const std::size_t character_count = g_library_controls_check ? 8 : g_mod_browsers[1].all.size();
-    {
+    const auto code_count = LibraryConsistencyView(g_code_library.view())->items.size();
+    const auto vehicle_count = LibraryConsistencyView(g_vehicle_library.view())->items.size();
+    const std::array<std::size_t, 4> counts{track_count, character_count, code_count, vehicle_count};
+    if (g_mods_page.pick_populated && !g_library_controls_check) {
+        const auto first = std::find_if(counts.begin(), counts.end(), [](std::size_t n) { return n != 0; });
+        if (first != counts.end()) {
+            if (!counts[std::clamp(g_mods_page.category, 0, 3)])
+                g_mods_page.category = static_cast<int>(first - counts.begin());
+            g_mods_page.pick_populated = false;
+        }
+    }
+    g_installed_bar = {};
+    if (width >= 820.F) {
+        const char* names[] = {"Tracks", "Characters", "Custom Magic Codes", "Vehicles"};
+        for (std::size_t i = 0; i < counts.size(); ++i)
+            g_installed_bar.labels.emplace_back(std::string(dkr::localisation::source(names[i])) + " (" +
+                                                std::to_string(counts[i]) + ")");
+        g_installed_bar.category = g_mods_page.category;
+        g_installed_bar.locked = locked;
+    } else {
         PaddockEnter enter(0);
         const ImVec2 at = ImGui::GetCursorScreenPos();
-        const int chosen = DrawLibraryCategories(g_mods_page.category, track_count, character_count,
-                                                 LibraryConsistencyView(g_code_library.view())->items.size(),
-                                                 LibraryConsistencyView(g_vehicle_library.view())->items.size(), width);
+        const float refresh = PaddockButtonWidth("Refresh library", PaddockButtonKind::Link);
+        const bool stacked_refresh = width < 850.F || width - refresh < 680.F;
+        const float categories = stacked_refresh ? width : width - refresh - 12.F;
+        const int chosen =
+            DrawLibraryCategories(g_mods_page.category, track_count, character_count,
+                                  LibraryConsistencyView(g_code_library.view())->items.size(),
+                                  LibraryConsistencyView(g_vehicle_library.view())->items.size(), categories);
         float row = ImGui::GetItemRectSize().y;
         if (chosen != g_mods_page.category) {
+            g_mods_page.pick_populated = false;
             g_mods_page.category = chosen;
             g_mods_page.entered_at = PaddockClock();
         }
-        const float refresh = PaddockButtonWidth("Refresh library", PaddockButtonKind::Link);
         ImGui::SetCursorScreenPos(
-            {at.x + width - refresh, width < 850.0F ? at.y + row + 8.0F : at.y + (row - 42.0F) * 0.5F});
-        if (width < 850.0F)
+            {at.x + width - refresh, stacked_refresh ? at.y + row + 8.F : at.y + (row - 42.F) * .5F});
+        if (stacked_refresh)
             row += 50.0F;
         ImGui::BeginDisabled(locked);
         if (PaddockButton("Refresh library##library", PaddockButtonKind::Link)) {
@@ -7444,25 +7973,31 @@ void DrawModsLibrarySection(float width, const dkr::mods::ModLibraryView& mods, 
         ImGui::EndDisabled();
         ImGui::SetCursorScreenPos(at);
         ImGui::Dummy({width, row});
-        PaddockGap(20.0F);
+        PaddockGap(10.F);
     }
     if (g_mods_page.category == 3) {
         DrawVehicleLibrary(width, locked);
-        return;
-    }
-    if (g_mods_page.category == 2) {
+    } else if (g_mods_page.category == 2) {
         DrawCustomMagicCodeLibrary(width, locked);
-        return;
+    } else {
+        const bool characters = g_mods_page.category == 1;
+        if (!characters)
+            DrawFriendlyStatus(g_track_import_status, width, dkr::runtime::copy::Area::Mods);
+        DrawModCardBrowser(width, characters, mods, mods_locked, dkr_tracks,
+                           [] { g_mods_page.request_import_chooser = true; });
     }
-    const bool characters = g_mods_page.category == 1;
-    if (!characters)
-        DrawFriendlyStatus(g_track_import_status, width, dkr::runtime::copy::Area::Mods);
-    DrawModCardBrowser(width, characters, mods, mods_locked, dkr_tracks,
-                       [] { g_mods_page.request_import_chooser = true; });
-    PaddockEnter enter(7);
-    PaddockGap(22.0F);
-    PaddockText(PaddockReading(12.0F, false, 1.5F), PaddockRgb(0x9CB2BE), "Turn tracks on or off for your next game.",
-                width);
+    if (!g_installed_bar.labels.empty() && g_installed_bar.category != g_mods_page.category) {
+        g_mods_page.pick_populated = false;
+        g_mods_page.category = g_installed_bar.category;
+        g_mods_page.entered_at = PaddockClock();
+    }
+    if (g_installed_bar.refresh && !locked) {
+        g_legacy_imports.refresh();
+        g_code_library.refresh();
+        g_vehicle_library.job();
+        dkr::runtime::custom_tracks::reload();
+    }
+    g_installed_bar = {};
 }
 
 // Card caches follow the library snapshots; PLAY reads them too.
@@ -7497,19 +8032,22 @@ void DrawModLibraryPage(float, bool);
 void DrawTexturesPage(float, bool);
 void DrawModsHacks(float available_width, bool game_running = false) {
     namespace tracks_ns = dkr::runtime::custom_tracks;
-    // Each visit starts with every section closed, unless a link asked for one.
+    // Always open a usable section. Explicit links still take precedence.
     const int frame = ImGui::GetFrameCount();
     if (g_mods_page.context != ImGui::GetCurrentContext() || g_mods_page.last_frame != frame - 1) {
         g_mods_page.context = ImGui::GetCurrentContext();
         g_mods_page.section = std::exchange(g_mods_page.entry_section, -1);
+        g_mods_page.pick_populated = g_mods_page.section < 0;
+        if (g_mods_page.section < 0)
+            g_mods_page.section = kModsSectionLibrary;
         g_mods_page.filters_open = false;
         g_mods_page.disclosures.clear();
     }
     g_mods_page.last_frame = frame;
     if (g_mods_page.section >= int(dkr::library_ui::ModsSections.size()))
-        g_mods_page.section = -1;
+        g_mods_page.section = kModsSectionLibrary;
 
-    const float width = std::max(available_width, 1.F);
+    float width = std::max(available_width, 1.F);
     const float indent = std::floor((available_width - width) * 0.5F);
     if (indent > 0.0F)
         ImGui::Indent(indent);
@@ -7528,22 +8066,141 @@ void DrawModsHacks(float available_width, bool game_running = false) {
     // Card caches follow the library snapshots even while My mods is closed.
     RefreshModBrowserCards(mods);
 
+    const bool inline_rom = width >= 880.F;
+    bool session_details = false;
+    const bool show_session = width >= 850.F;
     DrawSharedPageHeader(
-        width, "INSTALLED MODS", "Your tracks, racers, vehicles and race modifiers.",
-        PaddockImportButtonWidth("Import mods"), [&] {
+        width, "INSTALLED MODS", {},
+        PaddockImportButtonWidth("Import mods") + (inline_rom ? 154.F : 0.F) + (show_session ? 156.F : 0.F), [&] {
+            if (show_session) {
+                session_details = PageHeaderButton("Session mods", 144.F, 56.F);
+                ImGui::SameLine(0, 12.F);
+            }
+            if (inline_rom) {
+                if (PageHeaderButton(revision ? "Go to Play" : "Choose ROM", 142.F, 56.F))
+                    go_to_play();
+                if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
+                    ImGui::SetTooltip("%s", dkr::localisation::source(dkr::store::LegacyRomInstallNotice).data());
+                ImGui::SameLine(0, 12.F);
+            }
             ImGui::BeginDisabled(mods_locked || mods.busy || picking);
             if (PaddockImportButton("Import mods", std::min(width, PaddockImportButtonWidth("Import mods"))))
                 g_mods_page.request_import_chooser = true;
             ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", dkr::localisation::source(dkr::store::LegacyRomInstallNotice).data());
         });
-    PaddockText(PaddockReading(13.F, false, 1.55F), PaddockRgb(0xFFC15A),
-                dkr::localisation::source(dkr::store::LegacyRomInstallNotice), width);
-    PaddockGap(12.F);
-
-    DrawLauncherFeatured(width, game_running);
-
-    // The ROM line.
+    // The section switcher.
     {
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        constexpr auto& labels = dkr::library_ui::ModsSections;
+        const float tab_height = PaddockSectionTabHeight();
+        float required = 10.F * (labels.size() - 1U);
+        for (const auto* label : labels)
+            required += PaddockSectionTabWidth(label);
+        const float extra = std::max(0.F, std::floor((width - required) / labels.size()));
+        float x = at.x;
+        float y = at.y;
+        for (int visual = 0; visual < static_cast<int>(labels.size()); ++visual) {
+            const int index = dkr::library_ui::ModsSectionOrder[visual];
+            const float tab = PaddockSectionTabWidth(labels[visual]) + extra;
+            if (x > at.x && x + tab > at.x + width) {
+                x = at.x;
+                y += tab_height + 10.0F;
+            }
+            ImGui::SetCursorScreenPos({x, y});
+            const bool open = g_mods_page.section == index;
+            if (PaddockSectionTab(labels[visual], open, tab)) {
+                g_mods_page.section = index;
+                g_mods_page.entered_at = PaddockClock();
+            }
+            x += tab + 10.0F;
+        }
+        const float bottom = y + tab_height + 10.F;
+        ImGui::GetWindowDrawList()->AddRectFilled({at.x, bottom}, {at.x + width, bottom + 2.0F}, PaddockCol(0x24495B));
+        ImGui::SetCursorScreenPos(at);
+        ImGui::Dummy({width, bottom + 2.0F - at.y});
+    }
+
+    if (!show_session)
+        session_details = PaddockButton("Session mods", PaddockButtonKind::Settings, width);
+    constexpr const char* session_title = "Session mods###installed-session-review";
+    if (session_details)
+        ImGui::OpenPopup(session_title);
+    if (ImGui::IsPopupOpen(session_title)) {
+        const auto* viewport = ImGui::GetMainViewport();
+        ImGui::SetNextWindowSize({std::min(710.F, viewport->WorkSize.x - 32.F), 0.F});
+        ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, {.5F, .5F});
+        if (BeginPaddockModalWindow(session_title,
+                                    ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.F, 12.F});
+            const float inner = ImGui::GetContentRegionAvail().x;
+            const bool enabled = dkr::session_content::next_enabled.load();
+            const bool frozen = mods_locked || mods.busy || picking;
+            PaddockText(PaddockReading(16.F), PaddockRgb(0xDAEAF2),
+                        frozen ? "Session settings are locked." : "Choose which mods to use for the next game.", inner);
+            ImGui::BeginDisabled(frozen);
+            if (PaddockCompactSwitch("###installed-session-mods", enabled) && !frozen) {
+                dkr::session_content::next_enabled = !enabled;
+                SaveSettings();
+            }
+            ImGui::SameLine();
+            PaddockText(PaddockReading(16.F, true), PaddockRgb(0xFFF6DA), "Enable session mods",
+                        std::max(1.F, ImGui::GetContentRegionAvail().x));
+            ImGui::EndDisabled();
+            const bool paired = inner >= 420.F;
+            const bool single_row = inner >= 600.F;
+            const float cell = single_row ? (inner - 20.F) / 3.F : paired ? (inner - 10.F) * .5F : inner;
+            const bool my_mods = PaddockButton("My mods", PaddockButtonKind::Settings, cell);
+            if (paired)
+                ImGui::SameLine(0.F, 10.F);
+            const bool codes = PaddockButton("Magic Codes", PaddockButtonKind::Settings, cell);
+            if (single_row)
+                ImGui::SameLine(0.F, 10.F);
+            const bool custom_codes =
+                PaddockButton("Custom codes", PaddockButtonKind::Settings, single_row ? cell : inner);
+            if (my_mods || codes || custom_codes) {
+                g_mods_page.section = codes ? kModsSectionMagic : kModsSectionLibrary;
+                if (custom_codes) {
+                    g_mods_page.category = 2;
+                    g_mods_page.pick_populated = false;
+                }
+                g_mods_page.entered_at = PaddockClock();
+                ImGui::CloseCurrentPopup();
+            }
+            const auto review = g_online_mod_sync ? g_online_mod_sync->snapshot() : dkr::mods::online::SyncView{};
+            if (review.manifest) {
+                if (ImGui::CollapsingHeader("Required mods")) {
+                    ImGui::BeginChild("##required", {0.F, 100.F}, true);
+                    for (const auto& mod : review.manifest->content)
+                        ImGui::TextWrapped("%s", mod.name.c_str());
+                    for (const auto& code : review.manifest->code)
+                        ImGui::TextWrapped("%s · %s", code.name.c_str(), code.version.c_str());
+                    ImGui::EndChild();
+                }
+                if (review.host_files && ImGui::CollapsingHeader("Missing files")) {
+                    ImGui::BeginChild("##missing", {0.F, 90.F}, true);
+                    for (const auto& mod : review.manifest->content)
+                        if (review.host_files->contains(mod.payload))
+                            ImGui::TextWrapped("%s", mod.name.c_str());
+                    for (const auto& code : review.manifest->code)
+                        if (review.host_files->contains(code.payload))
+                            ImGui::TextWrapped("%s · %s", code.name.c_str(), code.version.c_str());
+                    ImGui::EndChild();
+                }
+            } else {
+                PaddockText(PaddockReading(15.F), PaddockRgb(0xABC0CC),
+                            "Required mods and missing files appear when a lobby offers content.", inner);
+            }
+            if (PaddockButton("Back") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+                ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                ImGui::CloseCurrentPopup();
+            ImGui::PopStyleVar();
+            ImGui::EndPopup();
+        }
+    }
+    // Use a separate ROM line only if the header cannot fit both actions.
+    if (!inline_rom) {
         const ImVec2 at = ImGui::GetCursorScreenPos();
         std::size_t enabled = 0U;
         for (const auto& snapshot : {mods.tracks, mods.characters}) {
@@ -7584,7 +8241,7 @@ void DrawModsHacks(float available_width, bool game_running = false) {
                 go_to_play();
             height += text_height + 12.0F + 40.0F;
         }
-        height += 16.0F;
+        height += 4.F;
         ImGui::GetWindowDrawList()->AddRectFilled({at.x, at.y + height}, {at.x + width, at.y + height + 1.0F},
                                                   PaddockCol(0x325365));
         ImGui::SetCursorScreenPos(at);
@@ -7634,9 +8291,11 @@ void DrawModsHacks(float available_width, bool game_running = false) {
         PaddockGap(14.0F);
         PaddockAlert("Prepare the affected mods for the selected ROM.", width);
     }
-    PaddockGap(14.F);
-    PaddockText(PaddockReading(14.F, false, 1.5F), PaddockRgb(0xB0C9CC),
-                "Mod changes apply next game. Return to the launcher and leave your lobby to change them.", width);
+    if (mods_locked) {
+        PaddockGap(10.F);
+        PaddockText(PaddockReading(14.F, false, 1.5F), PaddockRgb(0xB0C9CC),
+                    "Mod changes apply next game. Return to the launcher and leave your lobby to change them.", width);
+    }
     if (mods.busy) {
         PaddockGap(14.0F);
         const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -7653,41 +8312,16 @@ void DrawModsHacks(float available_width, bool game_running = false) {
     if (!g_legacy_import_status.empty())
         DrawFriendlyStatus(g_legacy_import_status, width, dkr::runtime::copy::Area::Mods);
 
-    // The section switcher.
-    PaddockGap(24.0F);
-    {
-        const ImVec2 at = ImGui::GetCursorScreenPos();
-        constexpr auto& labels = dkr::library_ui::ModsSections;
-        const float tab_height = PaddockSectionTabHeight();
-        float x = at.x;
-        float y = at.y;
-        for (int visual = 0; visual < static_cast<int>(labels.size()); ++visual) {
-            const int index = dkr::library_ui::ModsSectionOrder[visual];
-            const float tab = PaddockSectionTabWidth(labels[visual]);
-            if (x > at.x && x + tab > at.x + width) {
-                x = at.x;
-                y += tab_height + 10.0F;
-            }
-            ImGui::SetCursorScreenPos({x, y});
-            const bool open = g_mods_page.section == index;
-            if (PaddockSectionTab(labels[visual], open)) {
-                g_mods_page.section = open ? -1 : index;
-                g_mods_page.entered_at = PaddockClock();
-            }
-            x += tab + 10.0F;
-        }
-        const float bottom = y + tab_height + 16.0F;
-        ImGui::GetWindowDrawList()->AddRectFilled({at.x, bottom}, {at.x + width, bottom + 2.0F}, PaddockCol(0x24495B));
-        ImGui::SetCursorScreenPos(at);
-        ImGui::Dummy({width, bottom + 2.0F - at.y});
-    }
-
     if (g_mods_page.section >= 0) {
-        PaddockGap(24.0F);
+        PaddockGap(12.0F);
+        PageScrollBody section_body("##installed-tools", g_mods_page.section, width,
+                                    g_mods_page.section != kModsSectionLibrary &&
+                                        g_mods_page.section != dkr::library_ui::TexturesSection);
         const bool tools_locked = mods_locked;
         if (g_mods_page.section == kModsSectionLibrary) {
             DrawModsLibrarySection(width, mods, mods_locked, dkr_tracks);
         } else if (g_mods_page.section == dkr::library_ui::TexturesSection) {
+            PaddockEnter enter(0);
             DrawTexturesPage(width, true);
         } else {
             constexpr std::array<std::array<const char*, 2>, 4> titles{{
@@ -7709,9 +8343,38 @@ void DrawModsHacks(float available_width, bool game_running = false) {
             if (g_mods_page.section == kModsSectionMagic) {
                 DrawMagicCodesSection(width, dkr::runtime::netplay::session().presentation_active());
             } else if (g_mods_page.section == kModsSectionTrackLab) {
-                DrawTrackLabSection(width, tools_locked || mods.busy, tracks);
+                DrawTrackLabSection(width, tools_locked || mods.busy, tracks, !game_running);
             } else {
+                PaddockText(PaddockReading(14.F, false, 1.5F), PaddockRgb(0xFFC15A),
+                            dkr::localisation::source(dkr::store::LegacyRomInstallNotice), width);
+                PaddockGap(12.F);
                 DrawModHelpSection(width, mods, mods_locked);
+                PaddockGap(16.F);
+                const auto codes = g_code_library.view();
+                const auto editor_link = [&](std::string_view id, const char* title) {
+                    const auto found = std::find_if(codes->items.begin(), codes->items.end(), [&](const auto& item) {
+                        return item.id == id && item.selected && item.approved && item.compatibility.empty();
+                    });
+                    if (found == codes->items.end())
+                        return;
+                    ImGui::BeginDisabled(mods_locked || picking || codes->busy);
+                    if (PaddockButton(title, PaddockButtonKind::Settings, std::min(width, 360.F))) {
+                        g_code_details = found->digest;
+                        g_code_scroll_to_settings = true;
+                        g_code_details_request = true;
+                    }
+                    ImGui::EndDisabled();
+                    PaddockGap(8.F);
+                };
+                editor_link("dkr_custom_trophies", "Custom Trophy Races");
+                editor_link(dkr::library_ui::AnalogueId, "Analogue Acceleration & Braking");
+                ImGui::BeginDisabled(!game_running || !dkr::sdk2::available());
+                if (PaddockImportButton("Custom Magic Code tools",
+                                        std::min(width, PaddockImportButtonWidth("Custom Magic Code tools")))) {
+                    dkr::sdk2::tools_open = true;
+                    g_overlay_visible = false;
+                }
+                ImGui::EndDisabled();
             }
         }
     }
@@ -7722,7 +8385,8 @@ void DrawModsHacks(float available_width, bool game_running = false) {
 
     DrawModImportChooser({revision != 0U, mods_locked || mods.busy || picking, [] { ImportLegacyModWithDialog(); },
                           [] { ImportTrackWithDialog(); }, [] { ImportTrackZipWithDialog(); }, go_to_play,
-                          [] { ImportMagicCodeWithDialog(); }, [] { ImportVehicleWithDialog(); }});
+                          [] { ImportMagicCodeWithDialog(); }, [] { ImportVehicleWithDialog(); },
+                          [] { ImportTexturePackWithDialog(); }});
     DrawDkrTrackDetails(dkr_tracks, revision != 0U, mods_locked || mods.busy || picking);
     DrawCustomMagicCodeDetails(mods_locked || picking);
     DrawVehicleDetails(mods_locked || picking);
@@ -7888,6 +8552,9 @@ void DrawGraphicsLaunchError() {
 }
 
 #include "runtime_play_ui.inl"
+// A negative result means normal operation. Only the authenticated, disposable
+// layout checker may select a local presentation fixture.
+int CompactLayoutStep();
 #include "runtime_online_ui.inl"
 #include "invite_ui.inl"
 
@@ -8048,6 +8715,30 @@ std::size_t LibraryCapturePlayer();
 #include "library_ui/navigation_check.inl"
 #include "library_ui/navigation_ui.inl"
 #include "controller_feedback/ui.inl"
+
+bool DrawSessionConfirmation(bool restart, bool in_game) {
+    const char* popup = restart ? "Restart DKR-R?" : "Quit DKR-R?";
+    if (!BeginSettingsDialog(popup, restart ? "Restart DKR-R?" : "Exit DKR-R?", 580.F))
+        return false;
+    const float width = SettingsDialogInner();
+    DetailText(restart ? "Close the current session and restart the application."
+                       : "Exit DKR-R and return to the desktop?",
+               width);
+    if (in_game)
+        DetailText("Unsaved progress may be lost.", width, kSetWarm);
+    PaddockGap(12.F);
+    const float action = std::max(1.F, std::min(196.F, (width - 12.F) * .5F));
+    const bool cancel = PaddockButton("Cancel", PaddockButtonKind::Plain, action) ||
+                        (ImGui::IsWindowFocused() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                                                      ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)));
+    ImGui::SetItemDefaultFocus();
+    ImGui::SameLine(0.F, std::max(0.F, width - 2.F * action));
+    const bool confirm = SavesRaceButton(restart ? "RESTART DKR-R" : "EXIT DKR-R", action, SavesTone::Danger);
+    if (cancel || confirm)
+        ImGui::CloseCurrentPopup();
+    EndSettingsDialog();
+    return confirm && !cancel;
+}
 
 bool HandleInputCaptureEvent(SDL_Event* event) {
     const auto mapping = dkr::runtime::platform::controller_mapping_progress();
@@ -8317,6 +9008,9 @@ void dkr::runtime::ui::show_run_return_cover(bool force) {
 dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window* window,
                                                                      const std::filesystem::path& preselected_rom,
                                                                      bool software_failure_recovery) {
+    const bool returning_to_lab = !g_lab_test_file.empty();
+    bool awaiting_lab_access = returning_to_lab;
+    FinishLabTest();
     graphics_check::use_once(graphics_check::GraphicsApi::Auto);
     auto last_graphics_config = graphics_check::requested_api();
     if constexpr (graphics_check::desktop)
@@ -8586,14 +9280,19 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
     int page = 0;
     if (!dkr::runtime::time_trial::last_result().message.empty())
         page = dkr::library_ui::LeaderboardsPage;
+    if (returning_to_lab) {
+        page = kPageModsHacks;
+        g_mods_page.section = kModsSectionTrackLab;
+        dkr::store::service().refresh_track_lab_access(true);
+    }
     int last_rendered_page = -1;
     int sidebar_selection = 0;
     bool focus_content = true;
     bool running = true;
-    dkr::library_ui::AutomaticStart automatic_start(dkr::library_ui::skip_launcher && !LibraryStartupCheckEnabled() &&
-                                                        !g_online_launch_host && g_online_launch_code.empty(),
-                                                    dkr::library_ui::startup_screen_seen, !preselected_rom.empty(),
-                                                    software_failure_recovery);
+    dkr::library_ui::AutomaticStart automatic_start(
+        !returning_to_lab && dkr::library_ui::skip_launcher && !LibraryStartupCheckEnabled() && !g_online_launch_host &&
+            g_online_launch_code.empty(),
+        dkr::library_ui::startup_screen_seen, !preselected_rom.empty(), software_failure_recovery);
     dkr::library_ui::LauncherFade launch_fade;
     TransitionFrame trial_handoff_image(nullptr, SDL_FreeSurface);
     TransitionFrame next_return_frame(nullptr, SDL_FreeSurface);
@@ -8611,6 +9310,14 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
     bool online_start_pending = false;
     bool launch_requested = false;
     std::filesystem::path mod_launch_rom;
+    const auto lab_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    const auto lab_verified = [] {
+        // The offline workspace never supplies an account ID or a review capability.
+        if (dkr::track_lab::owns_editor("@local", 0))
+            return true;
+        const auto user = dkr::store::service().view();
+        return dkr::store::track_lab_access(*user) && dkr::track_lab::owns_editor(user->lab.account, user->lab.session);
+    };
     // Events may arrive between redraw deadlines. Retain actions until the
     // next ImGui frame consumes them, including controller modal requests.
     bool request_quit_popup = false;
@@ -8915,22 +9622,23 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
             if (HandleInputCaptureEvent(&event)) {
                 return;
             }
+            if (dkr::track_lab::editing() && !automatic_start.active() && !online_start_pending) {
+                if (event.type == SDL_CONTROLLERDEVICEREMOVED ||
+                    (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_FOCUS_LOST))
+                    dkr::track_lab::interrupt();
+                if (event.type == SDL_QUIT ||
+                    (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_CLOSE))
+                    running = false;
+                dkr::runtime::platform::handle_window_shortcut(&event, false);
+                return;
+            }
             LibrarySidebarEvent(event);
             if (dkr::runtime::platform::handle_window_shortcut(&event, false)) {
                 return;
             }
-            if ((automatic_start.active() || online_start_pending) &&
-                ((event.type == SDL_KEYDOWN && event.key.keysym.scancode == SDL_SCANCODE_ESCAPE) ||
-                 (event.type == SDL_CONTROLLERBUTTONDOWN && event.cbutton.button == SDL_CONTROLLER_BUTTON_B))) {
-                if (online_start_pending) {
-                    online_start_pending = false;
-                    dkr::runtime::netplay::session().disconnect("Game startup cancelled.");
-                }
-                automatic_start.cancel();
-                g_mod_launch.cancel();
-                launch_fade.clear();
+            if ((automatic_start.active() || online_start_pending || (g_time_trial_request && launch_fade.started())) &&
+                HandleLaunchCancel(event))
                 return;
-            }
             if ((automatic_start.active() || online_start_pending) &&
                 (event.type == SDL_KEYDOWN || event.type == SDL_CONTROLLERBUTTONDOWN))
                 return;
@@ -8962,7 +9670,7 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
                     } else {
                         request_quit_popup = true;
                     }
-                } else if (!g_rom_browser.open && page == kPagePlay && rom_ready &&
+                } else if (!g_rom_browser.open && page == kPagePlay && !player_page::open && rom_ready &&
                            event.cbutton.button == SDL_CONTROLLER_BUTTON_START && !LibrarySidebarInputBlocked()) {
                     launch_requested = true;
                 }
@@ -8976,6 +9684,7 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
         if (!running)
             break;
 
+        bool draw_launcher_corners = false;
         const Uint32 launcher_window_flags = SDL_GetWindowFlags(window);
         const bool launcher_window_visible = (launcher_window_flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0U;
         const bool launcher_window_focused =
@@ -9063,6 +9772,27 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
             return_frame_captured = false;
             DeleteRankedPlayback(std::exchange(g_ranked_playback_file, {}));
         }
+        if (dkr::track_lab::editing()) {
+            dkr::store::service().refresh_track_lab_access();
+            const bool online =
+                online_start_pending || dkr::runtime::netplay::session().active() || OnlineModSelectionLocked();
+            const auto fresh = dkr::store::service().view();
+            awaiting_lab_access = awaiting_lab_access && !lab_verified() && fresh->lab_checking &&
+                                  std::chrono::steady_clock::now() < lab_deadline;
+            if ((!lab_verified() && !awaiting_lab_access) || online) {
+                awaiting_lab_access = false;
+                if (!g_lab_test_file.empty()) {
+                    launch_requested = false;
+                    automatic_start.cancel();
+                    g_mod_launch.cancel();
+                    FinishLabTest("Testing stopped. Check your account and offline status.");
+                }
+                dkr::track_lab::leave();
+            } else if (!g_lab_test_file.empty() && !launch_requested && !automatic_start.active() &&
+                       !g_mod_launch.snapshot().busy) {
+                FinishLabTest("Test cancelled. Your draft is safe.");
+            }
+        }
         if (launch_requested && dkr::crash_reports::view().consent.choice == -1)
             launch_requested = false;
         if (launch_requested && !graphics_ready && !graphics_pending) {
@@ -9092,6 +9822,11 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
                     automatic_start.cancel();
                     report_graphics_block();
                 }
+            } else if (!g_lab_test_file.empty() && !lab_verified()) {
+                g_mod_launch.dismiss();
+                automatic_start.cancel();
+                FinishLabTest("Sign in again to resume private testing.");
+                dkr::track_lab::leave();
             } else if (dkr::runtime::netplay::session().active()) {
                 // Online may have begun while the launch modal owned the selection.
                 g_mod_launch.dismiss();
@@ -9101,7 +9836,7 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
                 result.start_game = true;
                 result.rom_path = mod_launch_rom;
                 result.mods = prepared.prepared;
-                dkr::library_ui::runtime_intro.begin(false, launcher_theme.seconds());
+                dkr::library_ui::runtime_intro.begin(false, launcher_theme.seconds(), true);
                 dkr::runtime::startup::prepare_launch(
                     g_skip_intro, false,
                     dkr::runtime::custom_tracks::auto_boot_enabled() &&
@@ -9147,17 +9882,33 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
 
         const auto launcher_ui_build_started = std::chrono::steady_clock::now();
         ImGui_ImplSDLRenderer2_NewFrame();
+        // In the 3D editor poll the assigned controller once through the
+        // launcher. A second SDL poll would also scroll the tool panels.
+        const bool camera_input = dkr::track_lab::camera_input();
+        if (camera_input)
+            ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+        else
+            ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
         ImGui_ImplSDL2_NewFrame();
-        dkr::runtime::platform::update_ui_gamepad_navigation();
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+        dkr::runtime::platform::update_ui_gamepad_navigation(camera_input);
+        if (camera_input && !launcher_window_focused)
+            dkr::library_ui::navigation_connected.store(0, std::memory_order_relaxed);
+        g_library_navigation[0].editor_owns_input = dkr::track_lab::editing();
+        if (dkr::track_lab::canvas_input())
+            ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
         ImGui::NewFrame();
-        if (const int step = LibraryTakeSidebarStep(false)) {
+        if (const int step = LibraryTakeSidebarStep(false); step && !dkr::track_lab::editing()) {
             sidebar_selection = StepSidebarSelection(sidebar_selection, step);
             if (sidebar_selection < launcher_page_count) {
                 page = sidebar_selection;
                 focus_content = true;
+            } else {
+                // Restart, Exit and the navigation toggle take focus away from the page.
+                ImGui::SetWindowFocus(nullptr);
             }
         }
-        if (LibraryTakeContentMotion(false))
+        if (LibraryTakeContentMotion(false) && !dkr::track_lab::editing())
             sidebar_selection = dkr::library_ui::sidebar_parent(page);
         int hud_viewport_width = 0;
         int hud_viewport_height = 0;
@@ -9166,6 +9917,8 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
         // The opaque cloud backdrop (or opaque missing-asset fallback) covers
         // this entire undecorated window. Drawing ImGui's background underneath
         // it wastes a full software-rendered viewport every frame.
+        if (!automatic_start.active() && !online_start_pending && !(g_time_trial_request && launch_fade.started()))
+            dkr::library_ui::launch_cancel.reset();
         if (capture_return_frame) {
             DrawAutomaticStart(automatic_start, launcher_background, renderer, launcher_background_scroll,
                                bounded_software_return, launcher_theme.theme(), launcher_theme.seconds(), nullptr,
@@ -9193,7 +9946,39 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
         } else if (automatic_start.active() || LibraryStartupCheckEnabled())
             DrawAutomaticStartFrame(automatic_start, launcher_background, renderer, launcher_background_scroll,
                                     bounded_software_return, launcher_theme.theme(), launcher_theme.seconds());
-        else {
+        else if (awaiting_lab_access) {
+            BeginMainWindow("Track Lab return");
+            ImGui::TextUnformatted("Checking Mod Library access...");
+            ImGui::End();
+        } else if (dkr::track_lab::editing() && lab_verified()) {
+            BeginMainWindow("DKR-R Track Lab", ImGuiWindowFlags_NoBackground);
+            DrawLauncherBackdrop(launcher_background, renderer, launcher_background_scroll, bounded_software_return);
+            const bool playable =
+                rom_ready && graphics_ready && !DialogJobRunning() && !g_mod_launch.snapshot().modal &&
+                !g_legacy_imports.snapshot().busy && !g_code_library.view()->busy && g_lab_test_file.empty() &&
+                dkr::store::installations().view()->ready && !dkr::store::installations().view()->busy &&
+                !OnlineModSelectionLocked() && !dkr::runtime::netplay::session().active();
+            ImGui::PushFont(PaddockReading(16.F, true).font);
+            auto [file, vehicle] = dkr::track_lab::draw_editor(renderer, playable, PaddockSign(22.F).font, g_font_title,
+                                                               rom_ready ? selected_rom : std::filesystem::path{});
+            ImGui::PopFont();
+            ImGui::End();
+            if (!file.empty() && playable && lab_verified()) {
+                std::string error;
+                const auto scratch = g_config_directory / "track-lab" / "sessions" /
+                                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+                if (!dkr::runtime::enhancements::modern_presentation_enabled()) {
+                    error = "Choose Modern in Graphics before a local test.";
+                } else if (dkr::runtime::custom_tracks::begin_lab_preview(file, scratch, error, vehicle)) {
+                    g_lab_scratch = scratch;
+                    g_lab_test_file = file;
+                    launch_requested = true;
+                }
+                if (!launch_requested) {
+                    dkr::track_lab::report_test(file, false, error);
+                }
+            }
+        } else {
             BeginMainWindow("DKR-R Startup", ImGuiWindowFlags_NoBackground);
             if (launcher_profile.enabled())
                 ImGui::GetWindowDrawList()->AddCallback(LauncherDrawProfileRange::begin, &background_profile);
@@ -9241,7 +10026,8 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
                                 {ImGui::GetStyle().ItemSpacing.x, sidebar_layout.item_spacing_y});
             ImGui::BeginGroup();
             BrandBlock(nav_inner_width, sidebar_layout.logo_size);
-            ImGui::Dummy({0.0F, sidebar_layout.brand_gap});
+            if (sidebar_layout.brand_gap > 0.F)
+                ImGui::Dummy({0.0F, sidebar_layout.brand_gap});
             const auto sidebar_position = dkr::library_ui::sidebar_placement(
                 ImGui::GetWindowSize().y, nav_padding, ImGui::GetCursorPosY(), sidebar_layout.button_height,
                 sidebar_layout.item_spacing_y, sidebar_layout.action_section_gap, sidebar_layout.action_gap,
@@ -9312,7 +10098,7 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
                 ImGui::SetScrollY(0.0F);
                 last_rendered_page = page;
             }
-            ImGui::SetCursorPos({panel_padding, panel_padding});
+            ImGui::SetCursorPos({panel_padding, menu.top_padding});
             ImGui::PushItemWidth(right_inner_width);
             ImGui::PushTextWrapPos(panel_padding + right_inner_width);
             ImGui::BeginGroup();
@@ -9356,47 +10142,21 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
             ImGui::EndDisabled();
             DrawUpdateNotice(result, running);
             if (request_restart_popup) {
-                ImGui::OpenPopup("Restart DKR-R?");
+                LibraryOpenRailConfirmation(false, "Restart DKR-R?");
                 request_restart_popup = false;
             }
             if (request_quit_popup) {
-                ImGui::OpenPopup("Quit DKR-R?");
+                LibraryOpenRailConfirmation(false, "Quit DKR-R?");
                 request_quit_popup = false;
             }
-            if (BeginPaddedModal("Restart DKR-R?", ImGuiWindowFlags_AlwaysAutoResize)) {
-                ImGui::TextUnformatted("Restart DKR-R?");
-                if (ImGui::Button("CANCEL", {120.0F, 40.0F}))
-                    ImGui::CloseCurrentPopup();
-                ImGui::SameLine();
-                ImGui::PushStyleColor(ImGuiCol_Button, {0.92F, 0.43F, 0.06F, 1.0F});
-                if (ImGui::Button("RESTART DKR-R", {170.0F, 40.0F})) {
-                    SaveSettings();
-                    result.lifecycle_request = LifecycleRequest::Restart;
-                    running = false;
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::PopStyleColor();
-                ImGui::EndPopup();
-            }
-            if (BeginPaddedModal("Quit DKR-R?", ImGuiWindowFlags_AlwaysAutoResize)) {
-                ImGui::TextUnformatted("Exit DKR-R and return to the desktop?");
-                if (ImGui::Button("CANCEL", {120.0F, 40.0F}))
-                    ImGui::CloseCurrentPopup();
-                ImGui::SameLine();
-                ImGui::PushStyleColor(ImGuiCol_Button, {0.45F, 0.09F, 0.10F, 1.0F});
-                if (ImGui::Button("EXIT DKR-R", {140.0F, 40.0F})) {
-                    SaveSettings();
-                    result.lifecycle_request = LifecycleRequest::Exit;
-                    running = false;
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::PopStyleColor();
-                ImGui::EndPopup();
+            const bool restart = DrawSessionConfirmation(true, false);
+            if (restart || DrawSessionConfirmation(false, false)) {
+                SaveSettings();
+                result.lifecycle_request = restart ? LifecycleRequest::Restart : LifecycleRequest::Exit;
+                running = false;
             }
             ImGui::End();
-            dkr::launcher_themes::atlas_corners(ImGui::GetForegroundDrawList(), ImGui::GetMainViewport()->Pos,
-                                                ImGui::GetMainViewport()->Size, launcher_theme.theme(),
-                                                dkr::launcher_themes::preferences.calendar);
+            draw_launcher_corners = CompactLayoutStep() != 10 && CompactLayoutStep() != 28;
         }
         if (automatic_start.active() || online_start_pending)
             DrawLauncherFade(launch_fade, PaddockClock());
@@ -9421,8 +10181,33 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
         DrawSessionAnalogueModal();
         LibraryFinishUiFrame();
         PumpFeedbackUi(true);
+        const bool keyboard_check = CompactLayoutStep() == 28;
+        if (keyboard_check && g_text_entry_target == TextEntryTarget::None)
+            RequestCustomTextKeyboard("RACE CHAT", "", 257, [](const std::string&) {}, false, true);
         DrawTextEntryKeyboard();
-        DrawOnlineNotification();
+        const bool hud_check = CompactLayoutStep() == 10;
+        if (hud_check || keyboard_check) {
+            const auto* viewport = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(viewport->Pos);
+            ImGui::SetNextWindowSize(viewport->Size);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, PaddockRgb(0x071C29));
+            ImGui::Begin("##hud-check", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
+            ImGui::SetCursorPos({viewport->Size.x * .5F - 100.F, viewport->Size.y * .5F});
+            ImGui::TextDisabled("HUD layout check");
+            ImGui::End();
+            ImGui::PopStyleColor();
+            if (hud_check) {
+                trial::Progress example{};
+                example.started = true;
+                example.clock = 261;
+                example.lap = 1;
+                DrawTimeTrialHud(false, &example);
+            }
+        }
+        DrawCommunityEvents();
+        DrawOnlineNotification(hud_check, true);
         DrawOlToast();
         DrawOnlineStartCountdown();
         if (!online_start_pending)
@@ -9436,14 +10221,67 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
         DrawCrashReportingConsent();
         DrawGraphicsLaunchError();
         DrawLauncherSignIn();
-        ApplyPaddockModalDim();
 #if defined(__ANDROID__) || defined(DKR_IOS)
         if (dkr::runtime::mobile::editing()) {
             dkr::runtime::mobile::draw_controls(false);
             dkr::runtime::mobile::editor();
         }
 #endif
-        DrawAchievementToast();
+        DrawAchievementToast(hud_check);
+        if (g_display_preview.deadline) {
+            const auto now = SDL_GetTicks64();
+            const char* prompt = "Keep this window mode?";
+            ImGui::OpenPopup(prompt);
+            bool restore = now >= g_display_preview.deadline;
+            bool keep = false;
+            if (BeginSettingsDialog(prompt, prompt, 590.F)) {
+                const auto width = SettingsDialogInner();
+                const auto cfg = ultramodern::renderer::get_graphics_config();
+                const auto mode =
+                    cfg.wm_option == WindowMode::Fullscreen
+                        ? (dkr::delivery::exclusive.load() ? "Exclusive Fullscreen" : "Fullscreen Borderless")
+                        : (dkr::delivery::borderless.load() ? "Windowed Borderless" : "Windowed");
+                const auto remaining = restore ? 0ULL : g_display_preview.deadline - now;
+                DetailText("The previous mode will return automatically unless you confirm.", width);
+                DetailText(std::string("Window mode  /  ") + mode, width);
+                DetailText("Reverting in " + std::to_string((remaining + 999) / 1000) + " s", width);
+                ImGui::ProgressBar(std::clamp(static_cast<float>(remaining) / 15000.F, 0.F, 1.F), {width, 8.F}, "");
+                PaddockGap(18.F);
+                const float action = std::min(192.F, std::max(1.F, (width - 10.F) * .5F));
+                restore |= PaddockButton("Revert", PaddockButtonKind::Plain, action) ||
+                           ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                           ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+                ImGui::SetItemDefaultFocus();
+                ImGui::SameLine(0.F, std::max(0.F, width - 2.F * action));
+                keep = PaddockButton("Keep changes", PaddockButtonKind::Primary, action);
+                if (restore || keep)
+                    ImGui::CloseCurrentPopup();
+                EndSettingsDialog();
+            }
+            if (restore || keep) {
+                if (restore) {
+                    auto config = ultramodern::renderer::get_graphics_config();
+                    config.wm_option = g_display_preview.previous;
+                    dkr::delivery::borderless.store(!g_display_preview.decorated);
+                    dkr::delivery::exclusive.store(g_display_preview.exclusive);
+                    if (!dkr::runtime::launcher::apply_window_mode(window, config.wm_option == WindowMode::Fullscreen,
+                                                                   g_display_preview.exclusive)) {
+                        dkr::runtime::launcher::apply_window_mode(window, false, false);
+                        config.wm_option = WindowMode::Windowed;
+                        dkr::delivery::borderless.store(false);
+                    }
+                    ultramodern::renderer::set_graphics_config(config);
+                }
+                g_display_preview.deadline = 0;
+                SaveSettings();
+            }
+        }
+        ApplyPaddockModalDim();
+        if (draw_launcher_corners && g_paddock_modal_frame != ImGui::GetFrameCount())
+            dkr::launcher_themes::atlas_corners(ImGui::GetForegroundDrawList(), ImGui::GetMainViewport()->Pos,
+                                                ImGui::GetMainViewport()->Size, launcher_theme.theme(),
+                                                dkr::launcher_themes::preferences.calendar);
+        DrawWindowGrip();
         ImGui::Render();
         const auto launcher_ui_build_finished = std::chrono::steady_clock::now();
         ImDrawData* launcher_draw_data = ImGui::GetDrawData();
@@ -9565,12 +10403,19 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
     std::fprintf(stderr, "[perf][launcher-background] cache-rebuilds=%llu tiles=%llu\n",
                  static_cast<unsigned long long>(launcher_background.cache_rebuilds),
                  static_cast<unsigned long long>(launcher_background.tiles_submitted));
+    dkr::track_lab::release_renderer();
+    if (!result.start_game || g_lab_test_file.empty()) {
+        FinishLabTest();
+        dkr::track_lab::leave();
+    }
     launcher_art.release();
     ReleaseLauncherBackground(launcher_background);
     std::fprintf(stderr, "[perf][launcher-panels] cache-builds=%llu cache-hits=%llu\n",
                  static_cast<unsigned long long>(launcher_panel_cache.builds()),
                  static_cast<unsigned long long>(launcher_panel_cache.hits()));
     launcher_panel_cache.clear();
+    g_voice_test.stop();
+    g_session_voice.close();
     ImGui_ImplSDLRenderer2_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     ImGui::DestroyContext();
@@ -9581,6 +10426,8 @@ dkr::runtime::ui::StartupResult dkr::runtime::ui::run_startup_screen(SDL_Window*
     }
     dkr::store::service().gameplay(true);
     dkr::store::installations().safe_to_write(false);
+    StopCommunityRequests();
+    community_ui::update_presence(true);
     ReleaseAchievementAudio();
     ReleaseTextureDumpTextures();
     ReleaseDiscordProfileTexture();
@@ -9687,7 +10534,7 @@ bool dkr::runtime::ui::draw_replay_video_inputs(RT64::Application& application) 
     return true;
 }
 
-void dkr::runtime::ui::draw(RT64::Application& application) {
+void dkr::runtime::ui::draw(RT64::Application& application, float packed_hud_aspect) {
     // Publish only an atomic value; the raster worker snapshots it into the
     // next pass's push constants. No GPU resources or samplers are rebuilt.
     // Keep this before visibility checks so closing the overlay or changing
@@ -9701,7 +10548,7 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
         // Capture builds only the controller overlay before each authored present.
         return;
     PumpFriendPresence();
-    if (!g_overlay_visible.load())
+    if (!g_overlay_visible.load() && !dkr::sdk2::tools_open.load() && !dkr::runtime::magic_menu::selection())
         LibraryCancelAnalogueCapture();
     if (g_store_overlay_test && std::chrono::steady_clock::now() >= g_store_overlay_test_after) {
         g_overlay_visible = true;
@@ -9731,7 +10578,8 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
     const bool show_online_waiting = OnlineWaitingActive(online_session_view);
     const bool show_achievement_toast = AchievementToastVisible();
     const bool show_saving_progress = !show_overlay && dkr::cloud_saves::progress_writes.visible();
-    const bool show_mipmap_loading = RT64::mipLoadingVisible();
+    const bool show_mipmap_loading = dkr::runtime::texture_warm::show_feedback(
+        RT64::mipLoadingVisible(), RT64::MipConfiguration::blockingWait.load());
     const bool show_camera_tuning = CameraTuningVisible();
     const bool show_session_chat =
         dkr::runtime::netplay::session().presentation_active() &&
@@ -9741,11 +10589,12 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
 #if defined(__ANDROID__) || defined(DKR_IOS)
         false && // Touch Menu remains available, even when all other overlays are off.
 #endif
-        !show_starting_game && !show_achievement_toast && !show_saving_progress && !show_overlay && !show_fps &&
-        !show_crt && !show_online_error && !show_online_failure_modal && !show_online_notification && !show_network &&
-        !show_controller_input && !show_online_countdown && !show_online_waiting && !show_mipmap_loading &&
-        !show_camera_tuning && !show_session_chat && !show_time_trial && !keep_owned_ui && !magic_code &&
-        !dkr::sdk2::tools_open.load() && !dkr::sdk2::debug_available()) {
+        !dkr::delivery::grip.load(std::memory_order_relaxed) && !show_starting_game && !show_achievement_toast &&
+        !show_saving_progress && !show_overlay && !show_fps && !show_crt && !show_online_error &&
+        !show_online_failure_modal && !show_online_notification && !show_network && !show_controller_input &&
+        !show_online_countdown && !show_online_waiting && !show_mipmap_loading && !show_camera_tuning &&
+        !show_session_chat && !show_time_trial && !keep_owned_ui && !magic_code && !dkr::sdk2::tools_open.load() &&
+        !dkr::sdk2::debug_available()) {
         if (application.presentQueue->inspector != nullptr) {
             detach(application);
         }
@@ -9784,6 +10633,8 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
             if (selected < kMenuPageCount) {
                 g_overlay_page.store(selected);
                 g_overlay_focus_requested.store(true);
+            } else {
+                ImGui::SetWindowFocus(nullptr);
             }
         }
     if (show_overlay && LibraryTakeContentMotion(true))
@@ -9792,7 +10643,7 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
     if (show_overlay)
         StoreOverlayTestFrame();
     ApplyStyle();
-    if (DrawRuntimeReturningFromRun() || DrawRuntimeStartingGame()) {
+    if (DrawRuntimeReturningFromRun() || DrawRuntimeStartingGame(application)) {
         DrawOnlineFailureModal();
         if (show_online_error)
             DrawOnlineErrorNotification();
@@ -9808,6 +10659,7 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
                                                       : dkr::runtime::crt::ScaleMode::Stretch,
                                 g_crt_strength, g_crt_status);
     }
+    bool draw_overlay_corners = false;
     if (show_overlay && dkr::runtime::hud::editor::review_active()) {
         BeginMainWindow("DKR-R HUD Review", ImGuiWindowFlags_NoBackground);
         dkr::runtime::hud::editor::draw_review();
@@ -9821,9 +10673,7 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
         dkr::launcher_themes::displayed = overlay_theme.theme();
         dkr::launcher_themes::next_switch = overlay_theme.next();
         BeginMainWindow("DKR-R Overlay", ImGuiWindowFlags_NoBackground);
-        dkr::launcher_themes::atlas_corners(ImGui::GetForegroundDrawList(), ImGui::GetMainViewport()->Pos,
-                                            ImGui::GetMainViewport()->Size, overlay_theme.theme(),
-                                            dkr::launcher_themes::preferences.calendar);
+        draw_overlay_corners = true;
         const PaddockLauncherTypographyScope overlay_typography;
         bool request_quit_popup = false;
         bool request_restart_popup = false;
@@ -9878,7 +10728,8 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
                             {ImGui::GetStyle().ItemSpacing.x, sidebar_layout.item_spacing_y});
         ImGui::BeginGroup();
         BrandBlock(nav_inner_width, sidebar_layout.logo_size);
-        ImGui::Dummy({0.0F, sidebar_layout.brand_gap});
+        if (sidebar_layout.brand_gap > 0.F)
+            ImGui::Dummy({0.0F, sidebar_layout.brand_gap});
         const auto sidebar_position = dkr::library_ui::sidebar_placement(
             ImGui::GetWindowSize().y, nav_padding, ImGui::GetCursorPosY(), sidebar_layout.button_height,
             sidebar_layout.item_spacing_y, sidebar_layout.action_section_gap, sidebar_layout.action_gap,
@@ -9940,7 +10791,7 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
         }
         const float content_padding = menu.padding;
         const float content_inner_width = menu.inner_width;
-        ImGui::SetCursorPos({content_padding, content_padding});
+        ImGui::SetCursorPos({content_padding, menu.top_padding});
         ImGui::PushItemWidth(content_inner_width);
         ImGui::PushTextWrapPos(content_padding + content_inner_width);
         ImGui::BeginGroup();
@@ -9958,45 +10809,18 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
             // Open the modal in the same parent ID scope where it is rendered.
             // Opening it inside overlay-nav creates a different ImGui popup ID,
             // which made the Exit to Desktop button appear to do nothing.
-            ImGui::OpenPopup("Quit DKR-R?");
+            LibraryOpenRailConfirmation(true, "Quit DKR-R?");
         }
         if (request_restart_popup) {
-            ImGui::OpenPopup("Restart DKR-R?");
+            LibraryOpenRailConfirmation(true, "Restart DKR-R?");
         }
-        if (BeginPaddedModal("Restart DKR-R?", ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextUnformatted("Restart DKR-R?");
-            ImGui::TextDisabled("Unsaved progress may be lost.");
-            if (ImGui::Button("CANCEL", {120.0F, 40.0F}))
-                ImGui::CloseCurrentPopup();
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button, {0.92F, 0.43F, 0.06F, 1.0F});
-            if (ImGui::Button("RESTART DKR-R", {170.0F, 40.0F})) {
-                SaveSettings();
-                g_lifecycle_request.store(dkr::runtime::ui::LifecycleRequest::Restart, std::memory_order_release);
-                g_overlay_visible.store(false, std::memory_order_release);
-                ultramodern::quit();
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::PopStyleColor();
-            ImGui::EndPopup();
-        }
-        if (BeginPaddedModal("Quit DKR-R?", ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextUnformatted("Exit DKR-R and return to the desktop?");
-            ImGui::TextDisabled("Unsaved progress may be lost.");
-            if (ImGui::Button("CANCEL", {120.0F, 40.0F}))
-                ImGui::CloseCurrentPopup();
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button, {0.45F, 0.09F, 0.10F, 1.0F});
-            const bool confirm_leave_pressed = ImGui::Button("EXIT DKR-R", {140.0F, 40.0F});
-            if (confirm_leave_pressed) {
-                SaveSettings();
-                g_lifecycle_request.store(dkr::runtime::ui::LifecycleRequest::Exit, std::memory_order_release);
-                g_overlay_visible.store(false, std::memory_order_release);
-                ultramodern::quit();
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::PopStyleColor();
-            ImGui::EndPopup();
+        const bool restart = DrawSessionConfirmation(true, true);
+        if (restart || DrawSessionConfirmation(false, true)) {
+            SaveSettings();
+            using Request = dkr::runtime::ui::LifecycleRequest;
+            g_lifecycle_request.store(restart ? Request::Restart : Request::Exit, std::memory_order_release);
+            g_overlay_visible.store(false, std::memory_order_release);
+            ultramodern::quit();
         }
         ImGui::End();
     }
@@ -10015,7 +10839,6 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
         if (show_overlay)
             DrawLauncherSignIn();
         DrawSessionAnalogueModal();
-        LibraryFinishUiFrame();
         PumpFeedbackUi(true);
         DrawTextEntryKeyboard();
     }
@@ -10027,10 +10850,19 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
     DrawSdk2Debug();
     if (dkr::sdk2::tools_open.load())
         DrawSdk2Tools();
+    LibraryFinishUiFrame();
     DrawFpsOverlay(application);
     DrawNetworkOverlay();
+    DrawWindowGrip();
     DrawSessionChatOverlay(show_overlay);
+    DrawRaceFaces();
+    // The compact grid already owns the voice controls for this frame.
+    const bool grid_has_voice = show_overlay && g_online_page.context == ImGui::GetCurrentContext() &&
+                                g_online_page.last_frame == ImGui::GetFrameCount() && g_online_page.quick_lobby;
+    if (!grid_has_voice)
+        g_session_voice.overlay(show_overlay);
     DrawControllerInputOverlay();
+    DrawRaceStatusNotice(show_overlay);
     DrawOnlineStartCountdown();
     DrawOnlineWaitingNotification(online_session_view);
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
@@ -10047,14 +10879,22 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
         DrawOlToast();
     DrawCrashReportingConsent();
     ApplyPaddockModalDim();
+    if (draw_overlay_corners && g_paddock_modal_frame != ImGui::GetFrameCount())
+        dkr::launcher_themes::atlas_corners(ImGui::GetForegroundDrawList(), ImGui::GetMainViewport()->Pos,
+                                            ImGui::GetMainViewport()->Size, dkr::launcher_themes::displayed,
+                                            dkr::launcher_themes::preferences.calendar);
 #if defined(__ANDROID__) || defined(DKR_IOS)
     dkr::runtime::mobile::draw_controls(show_overlay);
     dkr::runtime::mobile::editor();
 #endif
     DrawPinnedAchievement();
     DrawAchievementToast();
-    if (show_saving_progress)
+    ImDrawList* saving_only = nullptr;
+    if (show_saving_progress) {
+        if (packed_hud_aspect > 0 && ImGui::GetForegroundDrawList()->VtxBuffer.empty())
+            saving_only = ImGui::GetForegroundDrawList();
         DrawSavingProgress();
+    }
     if (show_time_trial && !show_overlay) {
         DrawTimeTrialHud();
         if (!show_starting_game && dkr::runtime::time_trial::watching())
@@ -10063,7 +10903,24 @@ void dkr::runtime::ui::draw(RT64::Application& application) {
     if (show_time_trial)
         DrawRankedPodium();
     DrawSpeedrunningRestartConfirmation();
+#if defined(_WIN32)
+    if (dkr::online_stability::PresentProbe::enabled()) {
+        ImGui::GetForegroundDrawList()->AddCallback(
+            [](const ImDrawList*, const ImDrawCmd* cmd) {
+                if (auto capture = dkr::online_stability::PresentProbe::pending.exchange(nullptr))
+                    capture(cmd->UserCallbackData);
+            },
+            &application);
+    }
+#endif
     dkr::store::overlay::end();
+    if (!dkr::delivery::grip.load() && packed_hud_aspect > 0 && !show_overlay && !show_starting_game && !magic_code &&
+        !show_mipmap_loading && !show_camera_tuning && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+        // Inspector::newFrame owns frameMutex until endFrame. Finalize once
+        // while it is held. ImGui::Render is idempotent for this frame.
+        ImGui::Render();
+        dkr::display::pack_passive_hud(ImGui::GetDrawData(), packed_hud_aspect, saving_only);
+    }
     inspector->endFrame();
 }
 
@@ -10105,14 +10962,8 @@ bool dkr::runtime::ui::handle_runtime_event(SDL_Event* event) {
         trial::confirm_restart(false);
         return true;
     }
-    if (dkr::library_ui::runtime_intro_visible.load() &&
-        ((event->type == SDL_KEYDOWN && event->key.keysym.scancode == SDL_SCANCODE_ESCAPE) ||
-         (event->type == SDL_CONTROLLERBUTTONDOWN && event->cbutton.button == SDL_CONTROLLER_BUTTON_B))) {
-        g_lifecycle_request.store(dkr::runtime::ui::LifecycleRequest::StopGame);
-        g_overlay_visible = false;
-        ultramodern::quit();
+    if (dkr::library_ui::runtime_intro_visible.load() && HandleLaunchCancel(*event))
         return true;
-    }
     if (HandleSessionChatEvent(event))
         return true;
     if (dkr::runtime::invites::dialog()) {
@@ -10140,9 +10991,13 @@ bool dkr::runtime::ui::handle_runtime_event(SDL_Event* event) {
     }
     if (g_sdk2_key_capture && event->type == SDL_KEYDOWN && !event->key.repeat) {
         if (event->key.keysym.scancode != SDL_SCANCODE_ESCAPE)
-            g_sdk2_tools_key = event->key.keysym.scancode;
+            g_sdk2_shortcut.key = event->key.keysym.scancode;
         g_sdk2_key_capture = false;
-        SaveSettings();
+        return true;
+    }
+    if (g_sdk2_shortcut.active && dkr::sdk2::tools_open.load() && event->type == SDL_KEYDOWN && !event->key.repeat &&
+        event->key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
+        g_sdk2_shortcut.cancel = true;
         return true;
     }
     if (dkr::sdk2::available() && g_sdk2_tools_chord &&
@@ -10156,15 +11011,15 @@ bool dkr::runtime::ui::handle_runtime_event(SDL_Event* event) {
                 held |= flag;
             else
                 held &= ~flag;
-            if (held == 3 && previous != 3) {
+            if (held == 3 && previous != 3 && !g_sdk2_shortcut.active) {
                 dkr::sdk2::tools_open = !dkr::sdk2::tools_open.load();
                 g_overlay_visible = false;
                 return true;
             }
         }
     }
-    if (dkr::sdk2::available() && event->type == SDL_KEYDOWN && !event->key.repeat &&
-        event->key.keysym.scancode == g_sdk2_tools_key) {
+    if (!g_sdk2_shortcut.active && g_sdk2_tools_key != SDL_SCANCODE_UNKNOWN && dkr::sdk2::available() &&
+        event->type == SDL_KEYDOWN && !event->key.repeat && event->key.keysym.scancode == g_sdk2_tools_key) {
         dkr::sdk2::tools_open = !dkr::sdk2::tools_open.load();
         return true;
     }
@@ -10548,8 +11403,12 @@ bool dkr::runtime::ui::configure_owned_online_check(const rom::Identity& identit
             error = "DKR_OWNED_CHECK_TRACKS_DIR must be an absolute path to an existing directory.";
             return false;
         }
-        // Only the host offers courses; a joiner just accepts the lobby's, so it installs nothing.
-        if (host && !InstallOwnedCheckTracks(directory, error))
+        // Only the host offers courses. Isolated loopback tests can preinstall
+        // the same private course on joiners without publishing it to the Library.
+        const char* fixture = std::getenv("DKR_OWNED_CHECK_PREINSTALL_TRACKS");
+        const bool preinstall =
+            fixture && std::string_view(fixture) == "1" && std::getenv("DKR_OWNED_CHECK_LOCAL_SIGNAL");
+        if ((host || preinstall) && !InstallOwnedCheckTracks(directory, error))
             return false;
         g_owned_check_tracks = true;
         // Mod preparation checks the lobby against the Game Pak this run was started with.
@@ -10575,6 +11434,13 @@ bool dkr::runtime::ui::configure_owned_online_check(const rom::Identity& identit
         else
             std::fprintf(stderr, "[check][course] steering to world %d (first track, default vehicle)\n", world);
     }
+    // DKR_OWNED_CHECK_ADVENTURE=1: Game Select's Adventure and a new save
+    // (experimental_runtime.cpp's scripted menus; online owned sessions have
+    // JOINTVENTURE on by themselves). DKR_OWNED_CHECK_JV_ROUTE then takes exits
+    // on the lead's behalf (probe_jointventure.cpp).
+    if (const char* adventure = std::getenv("DKR_OWNED_CHECK_ADVENTURE");
+        adventure && std::string_view(adventure) == "1")
+        std::fprintf(stderr, "[check][jointventure] Game Select picks Adventure, a new save\n");
     if (const char* minigame = std::getenv("DKR_OWNED_CHECK_MINIGAME"); minigame && *minigame) {
         namespace check = dkr::runtime::netplay::experimental;
         if (minigame[1] || minigame[0] < '0' || minigame[0] >= '0' + check::kCheckCourseWorlds) {
@@ -10638,6 +11504,14 @@ bool dkr::runtime::ui::configure_owned_online_check(const rom::Identity& identit
             config.ar_option = ultramodern::renderer::AspectRatio::Expand;
             dkr::runtime::online_view::requested_layout = dkr::runtime::online_view::Layout::MyRacer;
         }
+        if (const char* match = std::getenv("DKR_OWNED_CHECK_MATCH_WINDOW"); match && std::string_view(match) == "1") {
+            dkr::display::preference = {dkr::display::Aspect::Window, 0, 1};
+            dkr::display::publish();
+            dkr::runtime::hud::set_mode(dkr::runtime::hud::LayoutMode::FitToViewport);
+        } else if (const char* hd = std::getenv("DKR_OWNED_CHECK_HD"); hd && std::string_view(hd) == "1") {
+            dkr::display::preference = {dkr::display::Aspect::Wide, 1080, 1};
+            dkr::display::publish();
+        }
         ultramodern::renderer::set_graphics_config(config);
     }
     online.configure_manifest(BuildNetplayManifest(identity));
@@ -10683,18 +11557,6 @@ bool dkr::runtime::ui::configure_owned_online_check(const rom::Identity& identit
             }
         };
     }
-    if (!host) {
-        dkr::runtime::spectators::request_party_join(&online, false);
-        return true;
-    }
-    g_online_experimental_rollback = true;
-    g_online_maximum_players = int(players);
-    g_online_automatic_delay =
-        std::getenv("DKR_OWNED_CHECK_DYNAMIC") && std::string_view(std::getenv("DKR_OWNED_CHECK_DYNAMIC")) == "1";
-    g_online_allow_spectators =
-        !(std::getenv("DKR_OWNED_CHECK_PARTY") && std::string_view(std::getenv("DKR_OWNED_CHECK_PARTY")) == "0");
-    g_online_manual_delay = 1;
-    g_online_rollback_window = 6;
     // This entry point is guarded by the NEW disposable-profile requirement.
     // Explicit qualification values never replace a player's saved settings.
     auto qualification_number = [](const char* name, int fallback, int minimum, int maximum) {
@@ -10709,6 +11571,57 @@ bool dkr::runtime::ui::configure_owned_online_check(const rom::Identity& identit
         }
         return number >= unsigned(minimum) && number <= unsigned(maximum) ? int(number) : fallback;
     };
+    // Disposable local peers can exercise real thumbnail delivery without
+    // reading any signed-in profile, downloading a picture or opening a mic.
+    const auto badge = qualification_number("DKR_OWNED_CHECK_BADGE", 0, 0, 8);
+    if (const char* local = std::getenv("DKR_OWNED_CHECK_LOCAL_SIGNAL");
+        badge && local && std::string_view(local) == "1") {
+        constexpr unsigned digits[] = {0, 0x24, 0x5d, 0x6d, 0x2e, 0x6b, 0x7b, 0x25, 0x7f};
+        constexpr unsigned colours[] = {0,        0xb72035, 0x2457bc, 0x037860, 0xb74d06,
+                                        0x7533c3, 0x006981, 0xa22079, 0x282d47};
+        dkr::faces::Image mark{};
+        const unsigned colour = colours[badge];
+        mark.fill(dkr::faces::pixel((colour >> 16) & 255, (colour >> 8) & 255, colour & 255));
+        for (unsigned y = 3; y < 15; ++y)
+            for (unsigned x = 5; x < 13; ++x) {
+                const unsigned segment = y < 5 ? 1 : y >= 13 ? 64 : (y == 8 || y == 9) ? 8 : 0;
+                const unsigned side = x < 7 ? (y < 9 ? 2 : 16) : x >= 11 ? (y < 9 ? 4 : 32) : 0;
+                if (digits[badge] & (segment | side))
+                    mark[y * dkr::faces::Size + x] = 0xffff;
+            }
+        // Optional, fixed-size RGB565 fixture for the local eight-peer display
+        // check. Never read the signed-in profile or accept a file or URL.
+        if (const char* raw = std::getenv("DKR_OWNED_CHECK_BADGE_565"); raw && *raw) {
+            const std::string_view hex(raw);
+            if (hex.size() != mark.size() * 4) {
+                error = "Invalid test portrait size.";
+                return false;
+            }
+            for (std::size_t i = 0; i < mark.size(); ++i) {
+                const auto* first = raw + i * 4;
+                const auto result = std::from_chars(first, first + 4, mark[i], 16);
+                if (result.ec != std::errc{} || result.ptr != first + 4) {
+                    error = "Invalid test portrait pixel.";
+                    return false;
+                }
+            }
+        }
+        dkr::faces::room.own(true, mark);
+        dkr::runtime::online_view::requested_label_size = 150;
+        dkr::runtime::online_view::requested_labels = dkr::runtime::online_view::Labels::NameAndPosition;
+    }
+    if (!host) {
+        dkr::runtime::spectators::request_party_join(&online, false);
+        return true;
+    }
+    g_online_experimental_rollback = true;
+    g_online_maximum_players = int(players);
+    g_online_automatic_delay =
+        std::getenv("DKR_OWNED_CHECK_DYNAMIC") && std::string_view(std::getenv("DKR_OWNED_CHECK_DYNAMIC")) == "1";
+    g_online_allow_spectators =
+        !(std::getenv("DKR_OWNED_CHECK_PARTY") && std::string_view(std::getenv("DKR_OWNED_CHECK_PARTY")) == "0");
+    g_online_manual_delay = 1;
+    g_online_rollback_window = 6;
     g_online_manual_delay = qualification_number("DKR_OWNED_CHECK_DELAY", 1, 0, 9);
     g_online_rollback_window = qualification_number("DKR_OWNED_CHECK_WINDOW", 6, 2, 20);
     std::fprintf(stderr, "[rollback][qualification] auto=%u delay=%u window=%u fresh-profile=1\n",
@@ -10725,6 +11638,10 @@ bool dkr::runtime::ui::configure_owned_online_check(const rom::Identity& identit
     // DKR_OWNED_CHECK_FULL_DETAIL=1: the self-test host creates a Full detail lobby.
     if (const char* full = std::getenv("DKR_OWNED_CHECK_FULL_DETAIL"); full && full[0] == '1' && !full[1])
         request.rules.full_detail = true;
+    // DKR_OWNED_CHECK_ADVENTURE=1: the self-test host creates an Adventure lobby.
+    if (const char* adventure = std::getenv("DKR_OWNED_CHECK_ADVENTURE");
+        adventure && adventure[0] == '1' && !adventure[1])
+        request.rules.adventure = true;
     request.save_mode = saves::OnlineSaveSeedMode::Fresh;
     // DKR_OWNED_CHECK_CLEARED=1: the disposable profile gets a save with every course cleared and the lobby
     // copies it, so Track Select offers each vehicle a track allows. DKR_OWNED_CHECK_MINIGAME needs the four keys.

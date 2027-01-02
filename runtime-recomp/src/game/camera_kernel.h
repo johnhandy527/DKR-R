@@ -4,11 +4,13 @@
 #include <stddef.h>
 enum { DKR_CAMERA_KERNEL_BYTES = 0x1000000, DKR_CAMERA_MAX_MATRICES = 4096 };
 typedef struct dkr_camera_matrix {
-    uint32_t address, identity, root;
+    uint32_t address, identity, root, object;
 } dkr_camera_matrix;
 typedef struct dkr_camera_draw_request {
     uint32_t view, scene, return_address, hide_object, full_screen;
     float position[3], yaw, pitch, roll, fov, near_plane, far_plane, aspect;
+    float horizontal_slope; // Signed eye translation / convergence. Private draw request only.
+    uint32_t retain_native_effects;
 } dkr_camera_draw_request;
 typedef struct dkr_camera_draw_result {
     uint32_t start, end, operations, matrix_count;

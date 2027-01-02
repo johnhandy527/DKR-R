@@ -7,6 +7,12 @@
 #include "linux_keyring.hpp"
 #include "store_vehicle_adapter.hpp"
 #include "mod_store.hpp"
+#include "diagnostic_logs/native.hpp"
+#include "track_lab/library_review.hpp"
+#include "achievement_account.hpp"
+#include "player_activity.hpp"
+#include "player_stats.hpp"
+#include <fstream>
 #include "launcher_sign_in_qr.hpp"
 #include "cloud_saves/progress.hpp"
 #include "performance_trace.hpp"
@@ -206,6 +212,7 @@ struct Request {
     std::string online_instance;
     unsigned test_port = 0;
     std::string room_player;
+    std::atomic<unsigned>* sent_percent = nullptr;
 };
 constexpr auto kReplayLimit = 3 * 1024 * 1024;
 std::string local_ranked_origin(unsigned port) {
@@ -321,10 +328,24 @@ Response http_once(const Request& r, std::stop_token stop, const Sink& sink) {
     auto wh = wide(headers);
     if (stop.stop_requested())
         throw Error("Transfer paused.");
+    const bool stream = r.sent_percent && !r.body.empty();
     if (!WinHttpSendRequest(request, wh.c_str(), DWORD(wh.size()),
-                            r.body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(r.body.data()),
-                            DWORD(r.body.size()), DWORD(r.body.size()), 0) ||
-        !WinHttpReceiveResponse(request, nullptr))
+                            stream || r.body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(r.body.data()),
+                            stream ? 0 : DWORD(r.body.size()), DWORD(r.body.size()), 0))
+        throw TransportFailure("Could not reach the library. Check your connection and retry.");
+    if (stream) {
+        for (std::size_t pos = 0; pos < r.body.size();) {
+            DWORD written = 0;
+            if (stop.stop_requested() ||
+                !WinHttpWriteData(request, r.body.data() + pos,
+                                  DWORD(std::min<std::size_t>(16384, r.body.size() - pos)), &written) ||
+                written == 0)
+                throw TransportFailure("The report upload was interrupted.");
+            pos += written;
+            r.sent_percent->store(unsigned(pos * 100 / r.body.size()));
+        }
+    }
+    if (!WinHttpReceiveResponse(request, nullptr))
         throw TransportFailure("Could not reach the library. Check your connection and retry.");
     Response response;
     response.url = r.url;
@@ -570,8 +591,12 @@ Response http_once(const Request& r, std::stop_token stop, const Sink& sink) {
     curl_easy_setopt(cleanup.curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(cleanup.curl, CURLOPT_XFERINFODATA, &transfer);
     curl_easy_setopt(
-        cleanup.curl, CURLOPT_XFERINFOFUNCTION, +[](void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
-            return static_cast<Transfer*>(p)->stop.stop_requested() ? 1 : 0;
+        cleanup.curl, CURLOPT_XFERINFOFUNCTION,
+        +[](void* p, curl_off_t, curl_off_t, curl_off_t total, curl_off_t sent) -> int {
+            const auto& t = *static_cast<Transfer*>(p);
+            if (t.request->sent_percent && total > 0 && sent >= 0)
+                t.request->sent_percent->store(unsigned(std::min<curl_off_t>(100, sent * 100 / total)));
+            return t.stop.stop_requested() ? 1 : 0;
         });
     const auto code = curl_easy_perform(cleanup.curl);
     if (transfer.error)
@@ -740,6 +765,12 @@ struct Service::Impl {
     std::filesystem::path root;
     std::string version, token, device, browser;
     unsigned account = 0;
+    unsigned lab_refresh_epoch{};
+    Clock::time_point lab_next_refresh{};
+    laboratory::Wall::time_point lab_session_limit{laboratory::Wall::time_point::max()};
+    std::atomic<bool> lab_paused{false};
+    bool lab_refresh_pending{};
+    std::shared_ptr<laboratory::ReviewZip> lab_review;
     bool configured = false, names_queued = false, gameplay = false;
     void preferences() {
         int layout;
@@ -762,9 +793,26 @@ struct Service::Impl {
     std::stop_source download_stop, login_stop;
     std::map<std::string, std::stop_source> preparation_stops;
 #include "mod_store/community_service.inl"
+#include "mod_store/achievement_sync.inl"
+#include "mod_store/player_sync.inl"
     // Workers are last: joined before the objects captured by their callbacks.
     std::jthread worker, image_worker, download_worker, auth_worker, cloud_save_worker, friends_worker;
     void publish() {
+        bind_collection();
+        if (lab_refresh_epoch != account || token.empty() || state.signing_in ||
+            (state.lab.session && (!laboratory::contributor(state.user, state.lab.account) ||
+                                   !laboratory::field(state.user, "role", state.lab.verified_role)))) {
+            lab_refresh_epoch = account;
+            lab_refresh_pending = false;
+            lab_next_refresh = {};
+            lab_paused = true;
+            state.lab = {};
+        }
+        state.lab_checking = lab_refresh_pending;
+        if (lab_review && lab_review->path != state.lab.download_zip) {
+            work.emplace_back([retired = std::move(lab_review)](std::stop_token) { (void)retired; });
+            cv.notify_all();
+        }
         const bool cloud_active = !token.empty() && !state.cloud_saves_account.empty() &&
                                   state.cloud_saves_account == text(state.user, "id", 160);
         cloud_saves::progress_writes.account(cloud_active ? std::optional(account) : std::nullopt);
@@ -1016,8 +1064,27 @@ struct Service::Impl {
             restore(stop);
             return;
         }
-        auto me = private_pages("/v1/me", {"requests", "reviews"}, credential, epoch, stop);
+        Json me;
+        try {
+            me = private_pages("/v1/me", {"requests", "reviews"}, credential, epoch, stop);
+        } catch (...) {
+            update([&](Snapshot& s) {
+                if (epoch == account)
+                    s.lab = {};
+            });
+            throw;
+        }
         auto user = me.value("user", Json{});
+        {
+            std::lock_guard lock(mutex);
+            if (epoch != account)
+                return;
+            if (state.lab.session && (!laboratory::contributor(user, state.lab.account) ||
+                                      !laboratory::field(user, "role", state.lab.verified_role))) {
+                state.lab = {};
+                publish();
+            }
+        }
         // Profile metadata is optional on older service deployments.
         try {
             const auto public_key = dkr::profile::bridge::card().public_key;
@@ -1085,6 +1152,7 @@ struct Service::Impl {
             if (epoch != account)
                 return;
             token = session;
+            lab_session_limit = laboratory::session_limit(response);
             state.user = user;
             publish();
         }
@@ -1412,6 +1480,49 @@ Service& service() {
     static Service value;
     return value;
 }
+bool ManualLogs::enabled() {
+#if defined(DKR_DIAGNOSTIC_LOG_DELIVERY) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
+    return true;
+#else
+    return false;
+#endif
+}
+std::string ManualLogs::platform() {
+    if (dkr::platform_badge::native().system == dkr::platform_badge::System::SteamDeck)
+        return "steamdeck";
+#ifdef _WIN32
+    return "windows";
+#else
+    return "linux";
+#endif
+}
+diagnostics::Account ManualLogs::current() {
+    auto& p = *service().impl_;
+    std::lock_guard lock(p.mutex);
+    if (!p.token.empty() && !p.state.signing_in && text(p.state.user, "status", 16) == "active")
+        return p.account;
+    return {};
+}
+diagnostics::Response ManualLogs::post(const diagnostics::Report& report, unsigned generation, std::stop_token stop,
+                                       std::atomic<unsigned>& progress) {
+    if (!enabled() || stop.stop_requested() || report.body.empty() || report.body.size() > 196608)
+        return {403, {}};
+    auto& p = *service().impl_;
+    Request request{std::string(Api) + "/v1/launcher/diagnostic-logs", "POST", report.body};
+    {
+        std::lock_guard lock(p.mutex);
+        if (p.account != generation || p.token.empty() || p.state.signing_in ||
+            text(p.state.user, "status", 16) != "active")
+            return {401, {}};
+        request.token = p.token;
+    }
+    request.limit = 4096;
+    request.sent_percent = &progress;
+    const auto response = http(std::move(request), stop);
+    if (current() != generation)
+        return {401, {}};
+    return {response.status, response.type.starts_with("application/json") ? response.body : std::string{}};
+}
 std::string download_key(const std::string& item, const std::string& release, const std::string& instance) {
     return item + "_" + release + (instance.empty() ? "" : "_" + instance);
 }
@@ -1436,12 +1547,38 @@ Json Service::web_room(Json event, unsigned& epoch, std::stop_token stop) {
     return response;
 }
 
+Json Service::community(Json event, std::stop_token stop) {
+    auto& p = *impl_;
+    Request request{std::string(Api) + "/v1/events", "POST", event.dump()};
+    unsigned generation;
+    {
+        std::lock_guard lock(p.mutex);
+        if (p.token.empty() || text(p.state.user, "status", 16) != "active" ||
+            text(p.state.user, "id", 80) != event.at("accountId").get<std::string>())
+            throw Error("Sign in with Discord to use Events.");
+        generation = p.account;
+        request.token = p.token;
+    }
+    request.timeout = 6000;
+    auto result = document(request, stop);
+    std::lock_guard lock(p.mutex);
+    if (generation != p.account || p.token != request.token || result.at("accountId") != event.at("accountId"))
+        throw Error("Account changed.");
+    return result;
+}
+
 void Service::gameplay(bool active) {
     cloud_saves::progress_writes.gameplay(active);
     dkr::storage::gameplay(active);
     auto& p = *impl_;
     {
         std::lock_guard lock(p.mutex);
+        if (active && !p.gameplay) {
+            p.lab_paused = true;
+            p.state.lab.verified = {};
+            p.state.lab.verified_wall = {};
+            p.lab_next_refresh = {};
+        }
         p.gameplay = active;
         if (active)
             p.download_stop.request_stop();
@@ -1470,10 +1607,12 @@ void Service::configure(const std::filesystem::path& config, std::string version
         p.auth_worker.request_stop();
         p.friends_worker.request_stop();
         p.cloud_save_worker.request_stop();
+        p.stats_worker.request_stop();
+        p.collection_worker.request_stop();
         p.community_tracking_worker.request_stop();
         p.cv.notify_all();
         for (auto* worker : {&p.worker, &p.image_worker, &p.download_worker, &p.auth_worker, &p.cloud_save_worker,
-                             &p.friends_worker, &p.community_tracking_worker})
+                             &p.friends_worker, &p.community_tracking_worker, &p.collection_worker, &p.stats_worker})
             if (worker->joinable())
                 worker->join();
     });
@@ -1483,6 +1622,8 @@ void Service::configure(const std::filesystem::path& config, std::string version
     p.image_worker = std::jthread([&p](std::stop_token stop) { p.image_run(stop); });
     p.download_worker = std::jthread([&p](std::stop_token stop) { p.download_run(stop); });
     p.friends_worker = std::jthread([&p](std::stop_token stop) { p.sync_directory(stop); });
+    p.stats_worker = std::jthread([&p](std::stop_token stop) { p.sync_player_stats(stop); });
+    p.collection_worker = std::jthread([&p](std::stop_token stop) { p.sync_collection(stop); });
     p.cloud_save_worker = std::jthread([this](std::stop_token stop) { publish_progress(stop); });
     p.community_tracking_worker = std::jthread([&p](std::stop_token stop) { p.community_tracking(stop); });
     p.queue([&p](std::stop_token stop) {
@@ -1554,6 +1695,7 @@ void Service::refresh() {
     auto& p = *impl_;
     p.queue([&p](std::stop_token stop) { p.refresh(stop); });
 }
+#include "track_lab/library_service.inl"
 void Service::load_leaderboards(std::string cursor, std::optional<LeaderboardTrackQuery> track) {
     if ((!cursor.empty() && !identifier(cursor)) ||
         (track && (!identifier(track->id) || (!track->vehicle.empty() && !identifier(track->vehicle)) ||
@@ -2238,6 +2380,7 @@ void Service::login(SignInMode mode) {
                 {
                     std::lock_guard lock(p.mutex);
                     p.token = token;
+                    p.lab_session_limit = laboratory::session_limit(result);
                     p.device = device;
                     ++p.account;
                     p.state.cloud_sync = cloud_saves::SyncStatus::Idle;
@@ -2344,7 +2487,26 @@ std::vector<std::uint8_t> Service::sync_release(std::string id, std::string dige
                                                 const std::function<void(std::size_t)>& received) {
     if (!identifier(id) || !hash_string(digest) || size == 0 || size > dkr::mods::MaxStaged)
         throw Error("Invalid Library release.");
-    const auto info = impl_->get("/v1/launcher/releases/" + id, stop);
+    // A join resolves each release independently. Retry only its interrupted
+    // read, leaving completed downloads and permanent failures untouched.
+    const auto transient = [](unsigned status) {
+        return status == 408 || status == 502 || status == 503 || status == 504;
+    };
+    Json info;
+    for (int attempt = 0;; ++attempt) {
+        if (stop.stop_requested())
+            throw Error("Mod Library sync cancelled.");
+        try {
+            info = impl_->get("/v1/launcher/releases/" + id, stop);
+            break;
+        } catch (const Error& error) {
+            if (attempt || stop.stop_requested() ||
+                (!dynamic_cast<const TransportFailure*>(&error) && !transient(error.status)))
+                throw;
+        }
+    }
+    if (stop.stop_requested())
+        throw Error("Mod Library sync cancelled.");
     const auto url = text(info, "url", 2048);
     if (!trusted_url(url) || text(info, "sha256", 64) != digest || !info.contains("bytes") ||
         !info["bytes"].is_number_unsigned() || info["bytes"].get<std::uint64_t>() != size)
@@ -2380,6 +2542,8 @@ std::vector<std::uint8_t> Service::sync_release(std::string id, std::string dige
                 if (received)
                     received(count);
             });
+            if (!attempt && transient(response.status) && !stop.stop_requested())
+                continue;
             if (response.status != 200 && response.status != 206)
                 throw Error("Library download unavailable.");
             if (bytes.size() == size)
@@ -2393,6 +2557,8 @@ std::vector<std::uint8_t> Service::sync_release(std::string id, std::string dige
         throw Error("Library download incomplete.");
     if (dkr::mods::sha256(bytes) != digest)
         throw Error("Library archive checksum mismatch.");
+    if (stop.stop_requested())
+        throw Error("Mod Library sync cancelled.");
     return bytes;
 }
 
@@ -2660,6 +2826,28 @@ void Service::resume_download(std::string key) {
             }
     });
     p.cv.notify_all();
+}
+bool Service::dismiss_failed_download(const Download& shown) {
+    if (!history::failed(shown.state))
+        return false;
+    auto& p = *impl_;
+    return p.queue([&p, shown](std::stop_token) {
+        bool removed = false;
+        p.update([&](Snapshot& s) { removed = history::dismiss_failure(s.downloads, shown); });
+        if (!removed)
+            return;
+        try {
+            p.persist_downloads();
+        } catch (...) {
+            // Leave a retryable entry if durable history could not be saved.
+            p.update([&](Snapshot& s) {
+                if (std::none_of(s.downloads.begin(), s.downloads.end(),
+                                 [&](const auto& d) { return d.key == shown.key; }))
+                    s.downloads.push_back(shown);
+            });
+            throw;
+        }
+    });
 }
 void Service::clear_completed_history() {
     auto& p = *impl_;

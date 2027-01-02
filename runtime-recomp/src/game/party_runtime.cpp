@@ -3,11 +3,15 @@
 #include <party_release.hpp>
 #include "rollback_policy.hpp"
 #include "party_runtime.hpp"
+#include "online_stability/tap_prediction.hpp"
 #include "confirmed_observer.hpp"
+#include "online_presentation/adaptive_picture.hpp"
+#include "online_presentation/forward_ticks.hpp"
 #include "online_stability/response_trace.hpp"
 #include "netplay/authoritative_state_codec.hpp"
 #include "netplay/experimental_checkpoint_hash.hpp"
 #include "netplay/legacy_identity.hpp"
+#include "netplay/session_links/menu_control.hpp"
 #include "netplay/failure_recorder.hpp"
 #include "netplay/state_cross_check.hpp"
 #include "mods/sdk2_bridge.hpp"
@@ -28,6 +32,51 @@ namespace {
 using Bytes = std::vector<std::uint8_t>;
 using Lane = net::TransportTrafficClass;
 constexpr auto Tick = std::chrono::nanoseconds(1000000000 / 30);
+
+// Confirmation can arrive in batches. Timestamp each advance at observation
+// time and report the slowest real 300-frame window, including time stalled.
+// A menu, new epoch or seat release starts a separate series.
+struct ConfirmedPace {
+    using Time = std::chrono::steady_clock::time_point;
+    std::array<Time, 301> times{};
+    std::uint32_t last = 0, count = 0;
+    Time report_at{};
+    double slowest = 0.;
+    void reset() {
+        count = 0;
+        slowest = 0.;
+    }
+    void observe(std::uint64_t epoch, std::uint32_t frame, Time now) {
+        if (!count || frame < last || frame - last > 300) {
+            last = frame;
+            count = 1;
+            times[last % times.size()] = now;
+            slowest = 0.;
+            report_at = now;
+            return;
+        }
+        if (last == frame)
+            return;
+        while (last < frame) {
+            ++last;
+            times[last % times.size()] = now;
+            if (count < times.size())
+                ++count;
+            if (count < times.size())
+                continue;
+            const double elapsed = std::chrono::duration<double>(now - times[(last - 300) % times.size()]).count();
+            if (elapsed <= 0.)
+                continue;
+            const double hz = 300. / elapsed;
+            slowest = slowest > 0. ? std::min(slowest, hz) : hz;
+            if (now >= report_at && last == frame) {
+                std::fprintf(stderr, "[party][official-pace] epoch=%llu frame=%u confirmed-300-hz=%.3f min-hz=%.3f\n",
+                             static_cast<unsigned long long>(epoch), last, hz, slowest);
+                report_at = now + std::chrono::seconds(5);
+            }
+        }
+    }
+};
 enum class Msg : std::uint8_t {
     Hello = 1,
     Offer,
@@ -58,7 +107,11 @@ enum class Msg : std::uint8_t {
     NeutralProof,
     NeutralCommit,
     CourseReport, // Optional observation to official coordinators only.
-    StartProgress = 28
+    StartProgress = 28,
+    ProvidePlayback = 29,
+    WatchCoordinator = 30,
+    ReturnOfferView = 31,
+    ReturnChoice = 32
 };
 struct Write {
     Bytes b;
@@ -133,12 +186,57 @@ Bytes command_bytes(const dkr::sdk2::Command& c) {
 }
 // Rebase only the driver's relative history cursor. Guest clocks, sidecar
 // cursors, SDK commands and irreversible effects keep their actual frame.
+namespace menu_pad = dkr::runtime::netplay::links::menu_control;
+unsigned vacancy_mask(const std::array<bool, RacingPorts>& neutral) {
+    unsigned mask = 0;
+    for (unsigned i = 0; i < RacingPorts; ++i)
+        if (neutral[i])
+            mask |= 1U << i;
+    return mask;
+}
+// Set the gameplay handoff beyond the last frame any peer could already
+// have predicted. Late confirmation, replay and spectators see the same tick.
+struct AdventureRetirements {
+    std::array<std::uint64_t, RacingPorts> first{};
+    unsigned active = 0;
+    void begin_scene() {
+        for (unsigned p = 0; p < RacingPorts; ++p)
+            if (first[p])
+                active |= 1U << p;
+        first.fill(0);
+    }
+    void schedule(unsigned port, std::uint32_t at, unsigned window) {
+        first[port] = std::uint64_t(at) + window + 1U;
+    }
+    unsigned mask(std::uint32_t frame) const {
+        unsigned result = active;
+        for (unsigned p = 0; p < RacingPorts; ++p)
+            if (first[p] && frame >= first[p])
+                result |= 1U << p;
+        return result;
+    }
+};
+menu_pad::SeatLeases seat_leases(const Party& roster) {
+    menu_pad::SeatLeases result{};
+    for (unsigned p = 0; p < RacingPorts; ++p)
+        result[p] = roster.snapshot().controls[p].generation;
+    return result;
+}
 class OffsetWorld final : public ex::Simulation {
     ex::OwnedGame& w_;
     std::uint32_t base_;
+    const std::uint8_t& picker_;
+    const Party& roster_;
+    const std::array<bool, RacingPorts>& neutral_;
+    const AdventureRetirements& retired_;
+    const bool adventure_;
 
   public:
-    OffsetWorld(ex::OwnedGame& w, std::uint32_t base) : w_(w), base_(base) {}
+    OffsetWorld(ex::OwnedGame& w, std::uint32_t base, const std::uint8_t& picker,
+                const std::array<bool, RacingPorts>& neutral, const Party& roster, const AdventureRetirements& retired,
+                bool adventure)
+        : w_(w), base_(base), picker_(picker), roster_(roster), neutral_(neutral), retired_(retired),
+          adventure_(adventure) {}
     ex::SimulationContract contract() const override {
         return w_.contract();
     }
@@ -146,6 +244,8 @@ class OffsetWorld final : public ex::Simulation {
         return w_.requires_confirmed_tick();
     }
     std::uint8_t input_dependencies() const override {
+        menu_pad::PickerScope scope(picker_, picker_ ? vacancy_mask(neutral_) : retired_.mask(base_),
+                                    seat_leases(roster_), adventure_);
         return w_.input_dependencies();
     }
     ex::RestoreStep prepare_tick(std::uint64_t e, std::uint32_t f, bool agreed, std::string& s) override {
@@ -171,6 +271,8 @@ class OffsetWorld final : public ex::Simulation {
         return w_.development_command(e, base_ + f, c, s);
     }
     bool tick(std::uint32_t f, const net::FrameInputs& i, ex::TickOutput& o, std::string& s) override {
+        menu_pad::PickerScope scope(picker_, picker_ ? vacancy_mask(neutral_) : retired_.mask(base_ + f),
+                                    seat_leases(roster_), adventure_);
         return w_.tick(base_ + f, i, o, s);
     }
     bool commit(std::uint64_t e, std::uint32_t f, std::span<const std::uint8_t> b, bool boundary,
@@ -204,6 +306,7 @@ class WatchingWorld final : public ObserverWorld {
                                                   : Work::Failed;
     }
     bool tick_and_commit(const ConfirmedFrame& f, std::string& e) override {
+        menu_pad::PickerScope scope(f.game_select_owner, f.vacant_seats, f.seat_leases, f.adventure_leases);
         net::FrameInputs inputs{};
         for (unsigned i = 0; i < RacingPorts; ++i)
             inputs[i] = packed(f.inputs[i]);
@@ -231,6 +334,7 @@ struct PartyRuntime::Impl {
     ex::OwnedGame& world;
     ex::PresentationMailbox& box;
     net::LaunchDescriptor launch;
+    std::uint8_t picker = launch.game_select_owner;
     HashState hash;
     dkr::online_stability::LiveDelay live_delay;
     bool delay_network_wait = false;
@@ -246,11 +350,36 @@ struct PartyRuntime::Impl {
     Clock::time_point clock_report_at{};
     ex::Step last_step = ex::Step::WaitingForLocalInput;
     unsigned delay_fill = 0;
+    dkr::runtime::online_presentation::PictureBudget picture_budget;
+    dkr::runtime::online_presentation::OfficialDrawBudget official_draw;
+    ConfirmedPace confirmed_pace;
+    bool official_eight() const {
+        return local_admission && launch.player_count == RacingPorts && race_clock.has_value();
+    }
+    dkr::online_stability::CorrectionBatch correction_batch;
+    std::uint32_t retired_repairs = 0;
     std::optional<Cursor> deferred_picture;
     std::shared_ptr<PartyLink> hub;
     MemberId local = 0, host = 0;
     bool authority = false, started = false, go = false;
     bool local_admission = false;
+    bool providing = false, coordinator_viewer = false;
+    struct Outstanding {
+        Bytes packet;
+        Clock::time_point sent;
+    };
+    std::map<std::uint32_t, Outstanding> outstanding;
+    void stop_providing() {
+        if (!providing)
+            return;
+        providing = false;
+        outstanding.clear();
+        deliveries.erase(host);
+        needing.erase(host);
+        feed.clear();
+        encoded.reset();
+        encode_pending.reset();
+    }
     struct NeutralVote {
         Cursor at;
         unsigned owner;
@@ -259,8 +388,32 @@ struct PartyRuntime::Impl {
         Clock::time_point expires;
     };
     std::optional<NeutralVote> vote;
+    std::optional<Clock::time_point> departure_deadline;
+    // A dropped peer cannot acknowledge the transfer of another dropped
+    // controller. Only the host link's authenticated retirement counts here.
+    // Waiting for a proof and retiring a simulated port are separate steps.
+    std::array<MemberId, RacingPorts> leaving{};
+    bool left_session(MemberId id) const {
+        if (!id || id == host || !server() || !private_adventure())
+            return false;
+        const auto* member = roster.find(id);
+        return member && member->role == Role::Racer && member->port && *member->port < launch.player_count &&
+               leaving[*member->port] == id && roster.snapshot().controls[*member->port].member == id;
+    }
+    std::map<MemberId, std::uint64_t> departure_proofs;
+    bool private_adventure() const {
+        return launch.adventure && !launch.development && !launch.game_select_owner && !local_admission &&
+               !coordinator_viewer;
+    }
+    bool hosted_adventure() const {
+        return private_adventure() && !watching() && driver && phase == Phase::Running && !swap;
+    }
+    bool retired_port(unsigned p) const {
+        return p < launch.player_count && (neutral[p] || (vote && vote->owner == p));
+    }
     std::array<bool, RacingPorts> neutral{};
     std::array<std::uint32_t, RacingPorts> neutral_next{};
+    AdventureRetirements retired_drivers;
     std::uint64_t match = 0, controls = 1, serial = 0, transfer_serial = 0, active_transfer = 0;
     Party roster;
     Cursor cursor{91, 0};
@@ -270,6 +423,7 @@ struct PartyRuntime::Impl {
     std::unique_ptr<ex::Driver> driver;
     WatchingWorld watch_world;
     ObserverPlayback playback;
+    bool draining_previous_scene = false;
     ConfirmedFeed feed;
     ConfirmedFrameBinding binding;
     dkr::spectator_admission::AdmissionRetry observer_retry;
@@ -287,6 +441,16 @@ struct PartyRuntime::Impl {
     std::optional<Baseline> encode_pending;
     struct Delivery {
         CheckpointSender sender;
+        // Only the driver that just proved this exact cutover can continue
+        // directly. Its stream is scoped to the new control generation.
+        std::optional<std::uint64_t> continuing;
+        bool awaiting_ack = false;
+        std::uint64_t stream() const {
+            return continuing ? ~*continuing : sender.offer().transfer;
+        }
+        bool ready_for_frames() const {
+            return continuing.has_value() || sender.complete();
+        }
         Digest raw_digest{};
         std::uint32_t actions = 0;
         bool offered = false, accepted = false, admitted = false;
@@ -296,6 +460,7 @@ struct PartyRuntime::Impl {
     MemberId delivery_turn = 0;
     Clock::time_point spectator_report_at{};
     std::map<MemberId, Delivery> deliveries;
+    Clock::time_point next_return_notice{};
     std::set<MemberId> needing, prepared;
     std::uint8_t reported_ready = 0;
     std::map<MemberId, Digest> scene_votes, frozen;
@@ -330,7 +495,21 @@ struct PartyRuntime::Impl {
     // its Go arrives. Only an actually activated release is a duplicate.
     std::optional<std::pair<Cursor, std::uint64_t>> activated_release;
     std::optional<std::pair<unsigned, MemberId>> swap;
+    // Only an observer authority can pair two independent requests. A driver can
+    // offer to one spectator and a spectator can ask for one place at a time.
+    struct Intent {
+        unsigned seat;
+        MemberId viewer;
+        Clock::time_point until;
+    };
+    std::map<MemberId, Intent> intents;
+    std::optional<Digest> viewer_proof;
+    bool full_transfer = false;
+    std::optional<SeatReturns::Claim> restoring;
+    std::optional<Clock::time_point> return_wait;
+    std::array<Clock::time_point, RacingPorts> retry_after{};
     std::uint32_t freeze = UINT32_MAX;
+    dkr::online_stability::SeatDeadline seat_deadline;
     std::uint64_t probe_id = 0;
     Cursor probe_cursor{};
     std::map<MemberId, Digest> proofs;
@@ -342,7 +521,7 @@ struct PartyRuntime::Impl {
     Impl(const void* k, ex::OwnedGame& w, ex::PresentationMailbox& b, net::LaunchDescriptor l, HashState h)
         : key(k), world(w), box(b), launch(l), hash(std::move(h)),
           live_delay(dkr::online_stability::control(k), l.input_delay_frames, l.rollback_window), hub(party_link(k)),
-          watch_world(w), playback(watch_world, launch_descriptor_hash(l), hash, 45),
+          watch_world(w), playback(watch_world, launch_descriptor_hash(l), hash, ObserverPlayback::LiveBufferFrames),
           binding([this](ConfirmedFrame f) { committed(std::move(f)); }), receiver(hash) {}
     bool server() const {
         return authority;
@@ -357,10 +536,21 @@ struct PartyRuntime::Impl {
         return server() || !watching();
     }
     unsigned port() const {
-        return member() && member()->port ? *member()->port : 4;
+        // A watcher owns no racing input. Index four is a real seat in an eight-player room.
+        return member() && member()->port ? *member()->port : RacingPorts;
     }
     Cursor next() const {
         return driver ? Cursor{cursor.epoch, base + driver->statistics().next_frame} : playback.view().next;
+    }
+    bool live_pacing(std::uint32_t reserved_ticks = 0) const {
+        if (phase == Phase::Running)
+            return true;
+        // Freeze is announced up to 480 ticks before the vote. Only the
+        // racing approach is eligible. Never repoll at the boundary itself.
+        if (phase != Phase::Freeze || !swap || !driver || launch.player_count != RacingPorts)
+            return false;
+        const auto frame = next().frame;
+        return frame < freeze && freeze - frame > reserved_ticks;
     }
     std::uint32_t confirmed() const {
         return driver ? base + driver->statistics().confirmed_frames : playback.view().next.frame;
@@ -368,7 +558,7 @@ struct PartyRuntime::Impl {
     std::set<MemberId> required() const {
         std::set<MemberId> ids{host};
         for (const auto& m : roster.snapshot().members)
-            if (m.role == Role::Racer)
+            if (m.role == Role::Racer && !(launch.adventure && !local_admission && m.port && retired_port(*m.port)))
                 ids.insert(m.id);
         return ids;
     }
@@ -393,10 +583,16 @@ struct PartyRuntime::Impl {
         return true;
     }
     void send(MemberId target, Msg type, std::span<const std::uint8_t> body = {}, Lane lane = Lane::Control) {
+        if (server() && private_adventure() && target) {
+            const auto* m = roster.find(target);
+            if (m && m->port && (retired_port(*m->port) || left_session(target)))
+                return;
+        }
         Write w;
+        w.b.reserve(21 + body.size());
         w.n('D', 1).n('P', 1).n('R', 1).n(2, 1).n(unsigned(type), 1).n(match).n(++serial).data(body);
         if (!party_send(key, target, w.b, lane)) {
-            if (type == Msg::StartProgress)
+            if (type == Msg::StartProgress || type == Msg::ReturnOfferView || type == Msg::ReturnChoice)
                 return;
             // The UI/transport may close the party after pulse's initial
             // snapshot. A send racing normal teardown is not queue overflow.
@@ -552,9 +748,14 @@ struct PartyRuntime::Impl {
     }
     void committed(ConfirmedFrame f) noexcept {
         try {
-            if (!server())
+            if (!server() && !providing)
                 return;
             f.cursor.frame += base;
+            f.game_select_owner = picker;
+            f.adventure_leases = private_adventure();
+            if (picker || f.adventure_leases)
+                f.seat_leases = seat_leases(roster);
+            f.vacant_seats = std::uint8_t(picker ? vacancy_mask(neutral) : retired_drivers.mask(f.cursor.frame));
             if (feed.current()) {
                 const auto result = feed.append(f);
                 if (result != FeedResult::Accepted && result != FeedResult::Duplicate) {
@@ -584,17 +785,24 @@ struct PartyRuntime::Impl {
         base = at.frame;
         authored = at.frame;
         deferred_picture.reset();
+        picture_budget = {};
+        official_draw = {};
+        confirmed_pace.reset();
         inputs.clear();
         local_history.clear();
         received_next.fill(base);
+        departure_deadline.reset();
         host_received = base;
         input_times.clear();
         repair_times.clear();
+        retired_repairs = 0;
+        correction_batch = {};
         newest_live.fill(base);
         have_live.fill(false);
         owned_observer_read_only(&world, watching());
         if (simulating()) {
-            offset = std::make_unique<OffsetWorld>(world, base);
+            offset = std::make_unique<OffsetWorld>(world, base, picker, neutral, roster, retired_drivers,
+                                                   private_adventure());
             driver = std::make_unique<ex::Driver>(*offset);
             const auto bytes = world.contract().state_bytes;
             const auto budget = std::clamp<std::size_t>(bytes * (std::size_t(launch.rollback_window) + 2) + 65536U,
@@ -639,10 +847,43 @@ struct PartyRuntime::Impl {
     Bytes go_body(Cursor at) {
         Write w;
         const auto members = wire::roster(roster.snapshot());
-        w.at(at).n(controls).data(members);
+        w.at(at).n(controls);
+        if (private_adventure())
+            w.n(vacancy_mask(neutral), 1);
+        w.data(members);
         return w.b;
     }
+    // The last authored samples of a departing seat can extend past a
+    // confirmed exit. They will never run. In that case the surviving
+    // peers' ordinary scene digest and prepared-state proofs replace the
+    // unreachable old-frame proof. Carry the loss on the matching Go.
+    void scene_departures(unsigned mask, Cursor at) {
+        const unsigned old = vacancy_mask(neutral);
+        if (mask == old && !vote)
+            return;
+        if (!private_adventure() || at.frame || at != cursor || (simulating() && phase != Phase::SceneReady) ||
+            (mask & old) != old || (vote && !(mask & (1U << vote->owner))) ||
+            mask >= (1U << launch.player_count) - 1U || (simulating() && (mask & (1U << port()))))
+            throw std::runtime_error("Invalid Adventure scene departure.");
+        for (unsigned p = 0; p < launch.player_count; ++p)
+            if (mask & (1U << p)) {
+                const auto id = roster.snapshot().controls[p].member;
+                if (!id || id == host ||
+                    (vote && p == vote->owner && vote->lease != roster.snapshot().controls[p].generation))
+                    throw std::runtime_error("Invalid Adventure departure lease.");
+            }
+        for (unsigned p = 0; p < launch.player_count; ++p)
+            neutral[p] = (mask & (1U << p)) != 0;
+        retired_drivers.active = mask;
+        retired_drivers.first.fill(0);
+        departure_proofs.clear();
+        vote.reset();
+        std::fprintf(stderr, "[party][neutral] epoch=%llu scene release mask=%u\n",
+                     static_cast<unsigned long long>(at.epoch), mask);
+    }
     void release(Cursor at) {
+        if (private_adventure() && phase == Phase::SceneReady && vote)
+            scene_departures(vacancy_mask(neutral) | (1U << vote->owner), at);
         const auto body = go_body(at);
         release_packet = body;
         release_retry = Clock::now() + std::chrono::milliseconds(500);
@@ -655,9 +896,37 @@ struct PartyRuntime::Impl {
         activate(at);
         update_hub();
     }
-    void activate(Cursor at) {
+    bool can_follow_return(Cursor at, std::uint64_t generation, const PartySnapshot& state) const {
+        if (!private_adventure() || !watching() || driver || phase != Phase::Freeze || !swap || swap->second == local ||
+            !at.frame || at != Cursor{cursor.epoch, freeze} || generation <= controls || generation - controls != 1 ||
+            !active_transfer || !admitted_at || admitted_at->epoch != at.epoch || admitted_at->frame > at.frame ||
+            !held || held->next != *admitted_at || receiving || decoding.valid() || draining_previous_scene)
+            return false;
+        const auto& view = playback.view();
+        if (view.phase != PlaybackPhase::Watching || view.next.epoch != at.epoch || view.received.epoch != at.epoch ||
+            view.next.frame > at.frame)
+            return false;
+        const auto expected = returned_roster(roster, swap->first, swap->second, at);
+        return expected && !state.handover && expected->controls == state.controls &&
+               expected->members == state.members && expected->generation == state.generation;
+    }
+    void activate(Cursor at, bool keep_playback = false) {
+        stop_providing();
+        draining_previous_scene = false;
+        if (at.frame)
+            std::fprintf(stderr, "[rotation] release epoch=%llu frame=%u seat=%u viewer=%u authority=%u\n",
+                         static_cast<unsigned long long>(at.epoch), at.frame, port(), unsigned(watching()),
+                         unsigned(server()));
         owned_observer_read_only(&world, watching());
         if (!simulating()) {
+            if (driver && swap && phase == Phase::Freeze && at == Cursor{cursor.epoch, freeze} && held &&
+                held->next == at && frozen.contains(local) && frozen.at(local) == signature(*held)) {
+                active_transfer = ~controls;
+                held->control_generation = controls;
+                admitted_at = at;
+                buffered.clear();
+                std::fprintf(stderr, "[rotation] following confirmed race frame=%u\n", at.frame);
+            }
             driver.reset();
             offset.reset();
             cursor = at;
@@ -669,12 +938,25 @@ struct PartyRuntime::Impl {
             if (world.confirmed_count() != at.frame)
                 throw std::runtime_error("Party release arrived before exact confirmed admission.");
             reset_driver(at);
+        } else if (keep_playback) {
+            // This viewer never changed seats. Retain the original admission
+            // and its ordered input stream. Only the next confirmed frame
+            // carrying the new lease changes the simulated driver.
+            std::fprintf(stderr, "[spectator][continuity] epoch=%llu frame=%u next=%u\n",
+                         static_cast<unsigned long long>(at.epoch), at.frame, playback.view().next.frame);
         } else if (held && held->next == at) {
             std::string e;
             if (!playback.offer(*held, e))
                 throw std::runtime_error(e);
         } else {
-            playback.request_resync("Loading the confirmed race");
+            // Release travels ahead of the delayed picture. Do not discard
+            // the final confirmed lap just because the next scene is loading.
+            const auto& previous = playback.view();
+            draining_previous_scene = !at.frame && previous.next.epoch && previous.next.epoch < at.epoch &&
+                                      previous.phase == PlaybackPhase::Watching && previous.queued &&
+                                      previous.queued <= 120;
+            if (!draining_previous_scene)
+                playback.request_resync("Loading the confirmed race");
             held.reset();
             admitted_at.reset();
             const bool matching = (receiving || decoding.valid()) && last_offer && last_offer->next == at &&
@@ -709,7 +991,10 @@ struct PartyRuntime::Impl {
         }
         phase = Phase::Running;
         freeze = UINT32_MAX;
+        restoring.reset();
+        return_wait.reset();
         swap.reset();
+        intents.clear();
         frozen.clear();
         scene_votes.clear();
         prepared.clear();
@@ -778,6 +1063,16 @@ struct PartyRuntime::Impl {
         const auto at = confirmed();
         return encoded->next.epoch == cursor.epoch && encoded->next.frame <= at && at - encoded->next.frame <= 60;
     }
+    void acknowledge_offer(std::uint64_t transfer) {
+        // A new offer can overtake the previous scene's decode. The host
+        // starts sending reliable chunks immediately on acknowledgement.
+        // Do not invite chunks while the single decoder cannot accept them.
+        if (receiving && decoding.valid())
+            return;
+        Write ack;
+        ack.n(transfer);
+        send(host, Msg::OfferAck, ack.b);
+    }
     void transfer(Clock::time_point now) {
         if (encoding.valid() && encoding.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             auto value = encoding.get();
@@ -808,6 +1103,12 @@ struct PartyRuntime::Impl {
             auto& d = deliveries.at(id);
             if (!roster.find(id) || id == local)
                 continue;
+            if (d.awaiting_ack && now - d.progress >= std::chrono::milliseconds(1200)) {
+                // A previous receiver may require a normal offer. Re-admit
+                // just that viewer, never hold the racers at this point.
+                needing.insert(id);
+                d.awaiting_ack = false;
+            }
             if (!d.offered || (!d.accepted && now - d.progress >= std::chrono::seconds(1))) {
                 send(id, Msg::Offer, encode_offer(d.sender.offer()), Lane::Control);
                 d.offered = true;
@@ -815,9 +1116,26 @@ struct PartyRuntime::Impl {
                 if (phase == Phase::Admission)
                     std::fprintf(stderr, "[party][checkpoint] offer bytes=%u\n", d.sender.offer().bytes);
             }
+            // A relay has two independent transport queues. Retain a bounded
+            // window until the actual spectator acknowledges each offset.
+            // Repairs use the same bulk lane and count against its budget.
+            if (providing && id == host && d.accepted && !d.admitted) {
+                auto retry = std::find_if(outstanding.begin(), outstanding.end(), [&](const auto& entry) {
+                    return now - entry.second.sent > std::chrono::milliseconds(900);
+                });
+                if (retry != outstanding.end()) {
+                    if (party_send(key, host, retry->second.packet, Lane::Checkpoint)) {
+                        retry->second.sent = now;
+                        ++chunks;
+                    }
+                    continue;
+                }
+                if (outstanding.size() >= 12)
+                    continue;
+            }
             const unsigned total_budget = phase == Phase::Admission ? 16 : 4;
-            for (unsigned peer_chunks = 0;
-                 d.accepted && chunks < total_budget && peer_chunks < (phase == Phase::Admission ? 4U : 1U);
+            for (unsigned peer_chunks = 0; !d.continuing && d.accepted && chunks < total_budget &&
+                                           peer_chunks < (phase == Phase::Admission ? 4U : 1U);
                  ++peer_chunks) {
                 const auto chunk = d.sender.next_chunk();
                 if (!chunk)
@@ -826,13 +1144,15 @@ struct PartyRuntime::Impl {
                 Write w;
                 w.n('D', 1).n('P', 1).n('R', 1).n(2, 1).n(unsigned(Msg::Chunk), 1).n(match).n(++serial).data(bytes);
                 if (party_send(key, id, w.b, Lane::Checkpoint)) {
+                    if (providing && id == host)
+                        outstanding.emplace(chunk->offset, Outstanding{w.b, now});
                     d.sender.sent();
                     d.progress = now;
                     ++chunks;
                 } else
                     break;
             }
-            if (d.sender.complete() && d.admitted && !required().contains(id) &&
+            if (d.ready_for_frames() && d.admitted && ((providing && id == host) || !required().contains(id)) &&
                 now - d.frames_at >= std::chrono::milliseconds(50) && feed.covers(d.sent)) {
                 if (d.queued.epoch != d.sent.epoch || d.queued.frame < d.sent.frame)
                     d.queued = d.sent;
@@ -844,7 +1164,7 @@ struct PartyRuntime::Impl {
                 auto frames = feed.after(first, repair ? 8 : std::min(8U, room));
                 if (!frames.empty()) {
                     Write w;
-                    w.n(d.sender.offer().transfer).data(wire::frames(frames));
+                    w.n(d.stream()).data(wire::frames(frames));
                     Write packet;
                     packet.n('D', 1)
                         .n('P', 1)
@@ -868,20 +1188,28 @@ struct PartyRuntime::Impl {
                         d.frames_at = now;
                     }
                 }
-            } else if (d.sender.complete() && feed.current() && !feed.covers(d.sent))
+            } else if (d.ready_for_frames() && feed.current() && !feed.covers(d.sent))
                 needing.insert(id);
         }
         if (!turns.empty())
             delivery_turn = turns.front();
         if (decoding.valid() && decoding.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             auto b = decoding.get();
-            held = b;
-            if (phase == Phase::Admission)
-                std::fprintf(stderr, "[party][checkpoint] decoded bytes=%zu\n", b.state->size());
-            if (!simulating()) {
-                std::string e;
-                if (!playback.offer(b, e))
-                    throw std::runtime_error(e);
+            if (receiving) {
+                // A newer, validated transfer supersedes the decoded scene.
+                // Resume its sender now, without waiting for an offer retry.
+                if (receiver.active() && !receiver.expired(now))
+                    acknowledge_offer(receiving->transfer);
+            } else {
+                held = b;
+                if (phase == Phase::Admission)
+                    std::fprintf(stderr, "[party][checkpoint] decoded bytes=%zu\n", b.state->size());
+                if (!simulating()) {
+                    std::string e;
+                    draining_previous_scene = false;
+                    if (!playback.offer(b, e))
+                        throw std::runtime_error(e);
+                }
             }
         }
         if (!server() && held && simulating() && !driver && admitted_at != held->next) {
@@ -924,7 +1252,13 @@ struct PartyRuntime::Impl {
         if (!wire::controller(r.b.subspan(r.pos, std::size_t(count)), sample, e))
             throw std::runtime_error(e);
         r.pos += std::size_t(count);
-        auto c = command(r.rest());
+        accept_sample(source, generation, sample, command(r.rest()), relay);
+    }
+    void accept_sample(MemberId source, std::uint64_t generation, const wire::ControllerSample& sample,
+                       dkr::sdk2::Command c, bool relay) {
+        if (launch.adventure && !local_admission && sample.port < launch.player_count &&
+            (neutral[sample.port] || (vote && sample.port == vote->owner && sample.cursor.frame >= vote->at.frame)))
+            return;
         if (generation != controls || sample.cursor.epoch != cursor.epoch || !driver ||
             sample.port >= launch.player_count || sample.lease != roster.snapshot().controls[sample.port].generation ||
             sample.cursor.frame < base || sample.cursor.frame >= freeze)
@@ -945,10 +1279,14 @@ struct PartyRuntime::Impl {
             if (sample.port == 0 && launch.development)
                 c = dkr::sdk2::take(true);
             inputs[id] = {sample.input, c};
-            Write body;
-            body.n(controls).n(wire::ControllerSampleBytes, 1).data(wire::controller(sample)).data(command_bytes(c));
-            if (relay)
+            if (relay) {
+                Write body;
+                body.n(controls)
+                    .n(wire::ControllerSampleBytes, 1)
+                    .data(wire::controller(sample))
+                    .data(command_bytes(c));
                 racers(Msg::Input, body.b, Lane::Authoritative);
+            }
         } else if (source != host && (launch.development || !c.empty() ||
                                       !roster.accepts(source, sample.port, sample.lease, sample.cursor)))
             return;
@@ -987,8 +1325,61 @@ struct PartyRuntime::Impl {
         if (server() && result == ex::InputResult::OutOfRange)
             inputs.erase({sample.cursor.frame, unsigned(sample.port)});
     }
+    void propose_departure(unsigned p, MemberId id, Clock::time_point now) {
+        const bool scene = phase == Phase::SceneVote || phase == Phase::ScenePrepare || phase == Phase::SceneReady;
+        if (!server() || !private_adventure() || watching() || swap || (!scene && !hosted_adventure()) ||
+            p >= launch.player_count || p == port() || !id || roster.snapshot().controls[p].member != id ||
+            retired_port(p) || vote)
+            throw std::runtime_error("Cannot agree on a departing racer during a controller change.");
+        if (scene) {
+            departure_deadline.reset();
+            vote =
+                NeutralVote{cursor, p, roster.snapshot().controls[p].generation, {}, now + std::chrono::seconds(120)};
+            return;
+        }
+        const Cursor at{cursor.epoch, received_next[p]};
+        if (at.frame < confirmed() || std::uint64_t(at.frame) > std::uint64_t(next().frame) + 49 ||
+            (have_live[p] && newest_live[p] >= at.frame))
+            throw std::runtime_error("A departing racer left a gap in the confirmed input history.");
+        // Leave notices may reach the host on separate polls, in the opposite
+        // order to the last inputs. A vote beyond another seat's frontier
+        // cannot complete if that seat has also left. Keep polling for inputs
+        // and authenticated departures before committing to a proof boundary.
+        const auto deadline = departure_deadline.value_or(now + std::chrono::seconds(8));
+        if (now >= deadline)
+            throw std::runtime_error("The disconnected seat could not be confirmed.");
+        for (unsigned q = 0; q < launch.player_count; ++q) {
+            if (neutral[q] || received_next[q] >= at.frame)
+                continue;
+            if (!departure_deadline)
+                std::fprintf(stderr, "[party][departure] port=%u boundary=%u waiting-for=%u received=%u\n", p, at.frame,
+                             q, received_next[q]);
+            departure_deadline = deadline;
+            return;
+        }
+        const auto lease = roster.snapshot().controls[p].generation;
+        departure_proofs.clear();
+        departure_deadline.reset();
+        vote = NeutralVote{at, p, lease, {}, deadline};
+        Write w;
+        w.at(at).n(p, 1).n(lease);
+        racers(Msg::NeutralProposal, w.b, Lane::Control);
+        text = "A racer left. Checking the last shared frame.";
+    }
+    bool departure_agreed() const {
+        for (auto id : required()) {
+            if (left_session(id))
+                continue;
+            const auto proof = departure_proofs.find(id);
+            if (proof == departure_proofs.end())
+                return false;
+            if (proof->second != *vote->proof)
+                throw std::runtime_error("The surviving racers disagree on the last shared frame.");
+        }
+        return true;
+    }
     void service_neutral(Clock::time_point now) {
-        if (!local_admission || !driver)
+        if (!driver || (!local_admission && !launch.adventure))
             return;
         if (vote) {
             if (now >= vote->expires || vote->at.epoch != cursor.epoch || confirmed() > vote->at.frame)
@@ -999,7 +1390,22 @@ struct PartyRuntime::Impl {
                     throw std::runtime_error("The last confirmed checkpoint is unavailable.");
                 Write w;
                 w.at(vote->at).n(vote->owner, 1).n(vote->lease).n(*vote->proof);
-                send(host, Msg::NeutralProof, w.b);
+                if (server() && hosted_adventure())
+                    departure_proofs[local] = *vote->proof;
+                else
+                    send(host, Msg::NeutralProof, w.b);
+            }
+            if (server() && hosted_adventure() && vote->proof && departure_agreed()) {
+                Write w;
+                w.at(vote->at).n(vote->owner, 1).n(vote->lease).n(*vote->proof);
+                racers(Msg::NeutralCommit, w.b, Lane::Control);
+                neutral[vote->owner] = true;
+                retired_drivers.schedule(vote->owner, vote->at.frame, launch.rollback_window);
+                neutral_next[vote->owner] = vote->at.frame;
+                std::fprintf(stderr, "[party][neutral] port=%u frame=%u host agreed\n", vote->owner, vote->at.frame);
+                vote.reset();
+                departure_proofs.clear();
+                text = "A racer left. Their seat is inactive until the lobby returns.";
             }
         }
         for (unsigned p = 0; p < launch.player_count; ++p) {
@@ -1023,14 +1429,28 @@ struct PartyRuntime::Impl {
             return;
         (void)r.n();
         const bool from_host = source == host;
-        if (!server() && !from_host && (local_admission || type != Msg::LiveInputs))
+        if (!server() && !from_host && (local_admission || private_adventure() || type != Msg::LiveInputs))
             return;
         if (server() && !roster.find(source))
             return;
         switch (type) {
+        case Msg::NeutralProof: {
+            if (!server() || !hosted_adventure() || !vote || source == local || !required().contains(source))
+                return;
+            const auto at = r.at();
+            const auto owner = r.n(1), lease = r.n(), proof = r.n();
+            r.end();
+            if (at != vote->at || owner != vote->owner || lease != vote->lease)
+                return;
+            const auto [it, added] = departure_proofs.emplace(source, proof);
+            if (!added && it->second != proof)
+                throw std::runtime_error("A departure confirmation changed.");
+            break;
+        }
         case Msg::NeutralProposal:
         case Msg::NeutralCommit: {
-            if (!from_host || !local_admission || !driver || phase != Phase::Running)
+            if (!from_host || (!local_admission && (!hosted_adventure() || server())) || !driver ||
+                phase != Phase::Running)
                 return;
             const auto at = r.at();
             const auto p = unsigned(r.n(1));
@@ -1041,20 +1461,75 @@ struct PartyRuntime::Impl {
                 throw std::runtime_error("Invalid controller boundary.");
             if (type == Msg::NeutralProposal) {
                 r.end();
+                if (!local_admission && (roster.snapshot().controls[p].member == host || received_next[p] > at.frame ||
+                                         (have_live[p] && newest_live[p] >= at.frame))) {
+                    std::fprintf(stderr,
+                                 "[party][departure] unexpected history port=%u boundary=%u received=%u newest=%u\n", p,
+                                 at.frame, received_next[p], newest_live[p]);
+                    throw std::runtime_error("The departing racer's input boundary is inconsistent.");
+                }
                 if (vote)
                     throw std::runtime_error("A controller change is already pending.");
                 vote = NeutralVote{at, p, lease, {}, now + std::chrono::seconds(8)};
                 break;
             }
             const auto proof = r.n();
+            const auto next_picker = picker ? std::uint8_t(r.n(1)) : std::uint8_t{};
             r.end();
             if (!vote || vote->at != at || vote->owner != p || vote->lease != lease || vote->proof != proof ||
                 confirmed() != at.frame)
                 throw std::runtime_error("Racers disagreed on the disconnected seat.");
+            if (picker) {
+                unsigned active = 0;
+                for (unsigned i = 0; i < launch.player_count; ++i)
+                    if (i != p && !neutral[i])
+                        active |= 1U << i;
+                if (!menu_pad::valid_picker(launch.player_count, active, next_picker) ||
+                    (picker != p + 1U && next_picker != picker))
+                    throw std::runtime_error("Invalid Game Select handoff.");
+                picker = next_picker;
+            }
             neutral[p] = true;
+            if (!local_admission)
+                retired_drivers.schedule(p, at.frame, launch.rollback_window);
             neutral_next[p] = at.frame;
+            if (!local_admission)
+                text = "A racer left. Their seat is inactive until the lobby returns.";
             vote.reset();
             std::fprintf(stderr, "[party][neutral] port=%u frame=%u confirmed\n", p, at.frame);
+            break;
+        }
+        case Msg::ProvidePlayback: {
+            // One bounded stream per contributor. Only the admitted coordinator
+            // can request a stream, and only it can receive the checkpoint.
+            if (!from_host || !local_admission || !driver || server() || watching())
+                return;
+            const auto e = r.n(), generation = r.n(), stream = r.n(4);
+            r.end();
+            if (e != cursor.epoch || generation != controls)
+                return;
+            if (!stream) {
+                stop_providing();
+                return;
+            }
+            if (phase != Phase::Running || stream <= (transfer_serial >> 32))
+                return;
+            stop_providing();
+            providing = true;
+            transfer_serial = stream << 32;
+            needing.insert(host);
+            std::fprintf(stderr, "[spectator][source] confirmed stream started epoch=%llu\n",
+                         static_cast<unsigned long long>(e));
+            break;
+        }
+        case Msg::WatchCoordinator: {
+            if (!from_host || server() || !watching() || launch.development || !roster.find(host) ||
+                roster.find(host)->port || r.n(4) != net::OfficialRollbackVersion)
+                return;
+            r.end();
+            std::scoped_lock lock(hub->mutex);
+            hub->host_routes_only = true;
+            coordinator_viewer = true;
             break;
         }
         case Msg::LocalAdmission: {
@@ -1112,9 +1587,7 @@ struct PartyRuntime::Impl {
             if (offer.transfer == active_transfer && (receiver.active() || held || decoding.valid())) {
                 if (!last_offer || offer != *last_offer)
                     throw std::runtime_error("Conflicting checkpoint offer retry.");
-                Write ack;
-                ack.n(offer.transfer);
-                send(host, Msg::OfferAck, ack.b);
+                acknowledge_offer(offer.transfer);
                 break;
             }
             if (!receiver.begin(offer, match, world.contract().schema, offer.bytes, now, e))
@@ -1129,9 +1602,7 @@ struct PartyRuntime::Impl {
             buffered.clear();
             if (phase == Phase::Admission)
                 std::fprintf(stderr, "[party][checkpoint] offer accepted bytes=%u\n", offer.bytes);
-            Write ack;
-            ack.n(offer.transfer);
-            send(host, Msg::OfferAck, ack.b);
+            acknowledge_offer(offer.transfer);
             break;
         }
         case Msg::Chunk: {
@@ -1143,6 +1614,12 @@ struct PartyRuntime::Impl {
                 throw std::runtime_error(e);
             const bool first = receiver.received_bytes() == 0;
             const auto result = receiver.receive(chunk, now, e);
+            if (coordinator_viewer &&
+                (result == CheckpointReceiver::Result::Accepted || result == CheckpointReceiver::Result::Duplicate)) {
+                Write receipt;
+                receipt.n(chunk.transfer).n(chunk.offset, 4);
+                send(host, Msg::OfferAck, receipt.b);
+            }
             if (first && result == CheckpointReceiver::Result::Accepted)
                 std::fprintf(stderr, "[party][checkpoint] first chunk received\n");
             if (result == CheckpointReceiver::Result::Rejected)
@@ -1170,7 +1647,7 @@ struct PartyRuntime::Impl {
             break;
         }
         case Msg::Ready: {
-            if (!server())
+            if (!server() && !(providing && from_host))
                 return;
             const auto at = r.at();
             const auto generation = r.n();
@@ -1178,11 +1655,25 @@ struct PartyRuntime::Impl {
             const auto actions = r.n(4);
             r.end();
             const auto delivery = deliveries.find(source);
+            // Spectators acknowledge playback via Ready. Frozen remains a
+            // racer-only vote. Never count this acknowledgement as a racer.
+            if (swap && source == swap->second && !full_transfer && !viewer_proof &&
+                (phase == Phase::Freeze || phase == Phase::SwapReady) && at == Cursor{cursor.epoch, freeze} &&
+                generation == controls && delivery != deliveries.end() && delivery->second.admitted &&
+                delivery->second.sent.epoch == at.epoch && roster.find(source) &&
+                roster.find(source)->role == Role::Spectator) {
+                Write proof;
+                proof.data(digest).n(actions, 4);
+                viewer_proof = hash(proof.b);
+                return;
+            }
             if (delivery == deliveries.end() || at != delivery->second.sender.offer().next ||
                 generation != delivery->second.sender.offer().control_generation ||
                 digest != delivery->second.raw_digest || actions != delivery->second.actions)
                 return;
             delivery->second.admitted = true;
+            if (providing && from_host)
+                outstanding.clear();
             if (phase == Phase::Admission)
                 std::fprintf(stderr, "[party][checkpoint] racer admission acknowledged\n");
             if (held && at == held->next && generation == held->control_generation && digest == held->digest &&
@@ -1223,16 +1714,103 @@ struct PartyRuntime::Impl {
                              static_cast<unsigned long long>(generation));
                 return;
             }
+            const auto active = picker ? unsigned(r.n(1)) : 0U;
+            const auto next_picker = picker ? unsigned(r.n(1)) : 0U;
+            const auto retired = private_adventure() ? unsigned(r.n(1)) : 0U;
+            if (picker && !menu_pad::valid_picker(launch.player_count, active, next_picker))
+                throw std::runtime_error("Invalid official Game Select roster.");
             if (!wire::roster(r.rest(), state, e) || state.host != host)
                 throw std::runtime_error(e);
+            // Both a voluntary exchange and a vacant-seat transfer require
+            // the exact local proof sent for this one control boundary.
+            std::optional<unsigned> resume;
+            bool relinquishing = false;
+            const bool taking_seat =
+                coordinator_viewer && std::any_of(state.members.begin(), state.members.end(), [&](const Member& m) {
+                    return m.id == local && m.role == Role::Racer;
+                });
+            const bool joining_adventure =
+                private_adventure() && watching() &&
+                std::any_of(state.members.begin(), state.members.end(),
+                            [&](const Member& m) { return m.id == local && m.role == Role::Racer; });
+            const bool reclaim = private_adventure() && at.frame && (simulating() || joining_adventure) &&
+                                 state.controls != roster.snapshot().controls;
+            if (reclaim) {
+                if (!swap || phase != Phase::Freeze || vote || swap->first >= launch.player_count ||
+                    (!joining_adventure && !neutral[swap->first]) || (joining_adventure && swap->second != local) ||
+                    retired >= (1U << launch.player_count) - 1U || (retired & (1U << swap->first)) ||
+                    (!joining_adventure && retired != (vacancy_mask(neutral) & ~(1U << swap->first))))
+                    throw std::runtime_error("Adventure controller return has no matching departure.");
+                const auto expected = returned_roster(roster, swap->first, swap->second, at);
+                if (!expected || state.handover || expected->controls != state.controls ||
+                    expected->members != state.members || expected->generation != state.generation)
+                    throw std::runtime_error("Adventure controller return has an unexpected roster.");
+            }
+            if (local_admission || taking_seat || reclaim) {
+                for (unsigned p = 0; p < launch.player_count; ++p) {
+                    const auto& prior = roster.snapshot().controls[p];
+                    const auto& incoming = state.controls[p];
+                    if (prior == incoming)
+                        continue;
+                    if (resume || phase != Phase::Freeze || !swap || swap->first != p ||
+                        swap->second != incoming.member || !incoming.member || incoming.starts != at ||
+                        at.epoch != cursor.epoch || freeze != at.frame || !held || held->next != at ||
+                        (!go && !taking_seat && !joining_adventure) || generation <= controls ||
+                        generation - controls != 1 || incoming.generation <= prior.generation ||
+                        incoming.generation - prior.generation != 1 || !frozen.contains(local) ||
+                        frozen.at(local) != signature(*held) || world.confirmed_count() != at.frame ||
+                        (taking_seat && incoming.member != local))
+                        throw std::runtime_error("Unconfirmed controller transfer.");
+                    if (!taking_seat && !reclaim && !neutral[p]) {
+                        const bool remains =
+                            std::any_of(state.members.begin(), state.members.end(), [&](const Member& m) {
+                                return m.id == prior.member && m.connected && m.role == Role::Spectator && !m.port;
+                            });
+                        if (!remains)
+                            throw std::runtime_error("Missing outgoing racer in a voluntary exchange.");
+                        relinquishing = prior.member == local;
+                    }
+                    resume = p;
+                }
+            }
+            const bool keep_playback = can_follow_return(at, generation, state);
             if (!(state.generation < roster.snapshot().generation && state.controls == roster.snapshot().controls) &&
                 !roster.replace_verified(std::move(state), e))
                 throw std::runtime_error(e);
             if (generation < controls)
                 return;
             controls = generation;
+            if (local_admission && watching()) {
+                if (!relinquishing || !resume)
+                    throw std::runtime_error("Racer became a spectator without a confirmed exchange.");
+                // An official watcher receives fresh checkpoints from another
+                // driver via the coordinator. Release the old live input role.
+                local_admission = false;
+                coordinator_viewer = true;
+                state_check = false;
+            } else if (coordinator_viewer && !watching()) {
+                if (!resume || phase != Phase::Freeze || !swap || swap->second != local || !frozen.contains(local) ||
+                    at != Cursor{cursor.epoch, freeze} || !held || held->next != at || port() != swap->first)
+                    throw std::runtime_error("Missing spectator state proof for coordinator handover.");
+                coordinator_viewer = false;
+                local_admission = true;
+                state_check = true;
+            }
+            if (picker) {
+                if (local_admission && (port() >= launch.player_count || !(active & (1U << port()))))
+                    throw std::runtime_error("Missing local racer in official release.");
+                picker = std::uint8_t(next_picker);
+                for (unsigned i = 0; i < launch.player_count; ++i)
+                    neutral[i] = !(active & (1U << i));
+            }
+            if (reclaim && resume)
+                restore_driver(*resume, retired, at);
+            else if (private_adventure() && simulating())
+                scene_departures(retired, at);
             update_hub();
-            activate(at);
+            activate(at, keep_playback);
+            if (resume)
+                neutral[*resume] = false;
             std::fprintf(stderr, "[party][release-receive] accepted role=%s epoch=%llu frame=%u controls=%llu\n",
                          watching() ? "spectator" : "racer", static_cast<unsigned long long>(at.epoch), at.frame,
                          static_cast<unsigned long long>(generation));
@@ -1247,9 +1825,10 @@ struct PartyRuntime::Impl {
             if (launch.development)
                 return; // SDK commands retain ordered authority delivery.
             dkr::online_stability::LiveInputs packet;
-            if (!dkr::online_stability::decode_live_inputs(r.rest(), packet))
+            const auto live_bytes = r.rest();
+            if (!dkr::online_stability::decode_live_inputs(live_bytes, packet))
                 throw std::runtime_error("Invalid live racing input batch.");
-            if (local_admission && packet.owner < neutral.size() && neutral[packet.owner])
+            if (packet.owner < neutral.size() && neutral[packet.owner])
                 return;
             if (packet.controls != controls || packet.epoch != cursor.epoch || !driver ||
                 packet.owner >= launch.player_count || packet.first < base ||
@@ -1267,17 +1846,14 @@ struct PartyRuntime::Impl {
                                               std::uint8_t(packet.owner),
                                               packet.lease,
                                               {v.buttons, v.x, v.y, v.accelerator, v.brake, v.driving_flags}};
-                Write body;
-                body.n(controls).n(wire::ControllerSampleBytes, 1).data(wire::controller(sample));
-                Read one{body.b};
-                receive_input(source, one, false);
+                // The live decoder already checked the entire batch, including the analog fields.
+                accept_sample(source, packet.controls, sample, {}, false);
             }
             const auto newest = packet.first + packet.count - 1;
             if (!server() && !local_admission && from_host && accepted_inputs != accepted_before &&
                 (!have_live[packet.owner] || newest > newest_live[packet.owner]) &&
                 roster.accepts(host, packet.owner, packet.lease, {packet.epoch, newest}) && phase == Phase::Running &&
-                !live_delay.lead() && !live_delay.host_lead() && !world.requires_confirmed_tick() &&
-                !world.scene_view().menu)
+                !live_delay.lead() && !live_delay.host_lead() && !world.requires_confirmed_tick() && !world.in_menu())
                 peer_clock.observe_arrival(newest, (std::max)(next().frame, live_delay.clock_frontier()), next_tick,
                                            schedule_now);
             if (accepted_inputs != accepted_before)
@@ -1288,7 +1864,7 @@ struct PartyRuntime::Impl {
             if (server())
                 for (const auto id : required())
                     if (id != local && id != source)
-                        send(id, Msg::LiveInputs, dkr::online_stability::encode_live_inputs(packet), Lane::Realtime);
+                        send(id, Msg::LiveInputs, live_bytes, Lane::Realtime);
             break;
         }
         case Msg::Frames: {
@@ -1354,7 +1930,9 @@ struct PartyRuntime::Impl {
         case Msg::Freeze: {
             if (!from_host || server())
                 return;
-            if (phase != Phase::Running && phase != Phase::Freeze)
+            const bool admitted_viewer =
+                !simulating() && phase == Phase::Admission && admitted_at && admitted_at->epoch == cursor.epoch;
+            if (phase != Phase::Running && phase != Phase::Freeze && !admitted_viewer)
                 return;
             const auto at = r.at();
             const auto p = unsigned(r.n(1));
@@ -1380,6 +1958,44 @@ struct PartyRuntime::Impl {
                 frozen[source] = digest;
             break;
         }
+        case Msg::ReturnOfferView: {
+            if (!from_host || server() || !private_adventure() || !watching())
+                return;
+            ReturnOffer offer;
+            offer.port = unsigned(r.n(1));
+            offer.lease = r.n();
+            offer.epoch = r.n();
+            offer.generation = r.n();
+            offer.race = r.n(1) == 1;
+            offer.choice = unsigned(r.n(1));
+            r.end();
+            offer.expires = now + std::chrono::seconds(5);
+            std::scoped_lock lock(hub->mutex);
+            if (offer.choice <= 2 && offer.current(hub->party.snapshot()) && offer.epoch == next().epoch &&
+                hub->local_watching() && !hub->stopping)
+                hub->recovery = offer;
+            break;
+        }
+        case Msg::ReturnChoice: {
+            if (!server() || !hosted_adventure() || vote || source == local || !member())
+                return;
+            const auto p = unsigned(r.n(1));
+            const auto lease = r.n(), epoch = r.n(), generation = r.n(), choice = r.n(1);
+            r.end();
+            if (p >= launch.player_count || !neutral[p] || epoch != cursor.epoch ||
+                generation != roster.snapshot().generation || (choice != 1 && choice != 2))
+                return;
+            const auto scene_now = world.scene_view();
+            if (choice == 2 && (scene_now.menu || scene_now.race_type != 0 || scene_now.level <= 0))
+                return;
+            std::scoped_lock lock(hub->mutex);
+            if (hub->stopping || !hub->peer(source) || !hub->departed[p] ||
+                generation != hub->party.snapshot().generation)
+                return;
+            const SeatReturns::Claim offer{p, hub->departed[p], source, hub->room_id, hub->launch_serial, lease};
+            hub->returns.choose(hub->party, offer, hub->room_id, hub->launch_serial, epoch, cursor.epoch, choice == 2);
+            break;
+        }
         case Msg::Swap: {
             if (!server())
                 return;
@@ -1392,6 +2008,32 @@ struct PartyRuntime::Impl {
                 (source != incoming && sender->port != p))
                 return;
             std::scoped_lock lock(hub->mutex);
+            if (private_adventure() && (neutral[p] || hub->departed[p])) {
+                if (source == incoming && hub->departed[p] && hub->peer(source))
+                    hub->returns.request(hub->party, p, source, hub->room_id, hub->launch_serial);
+                return;
+            }
+            if (watching() && hub->host_routes_only) {
+                if (phase != Phase::Running || swap || incoming == local ||
+                    hub->party.snapshot().generation != roster.snapshot().generation)
+                    return;
+                const auto owner = roster.snapshot().controls[p].member;
+                if (!owner || owner == incoming || !sender->connected || !replacement->connected)
+                    return;
+                intents.insert_or_assign(source, Intent{p, incoming, now + std::chrono::seconds(20)});
+                auto other = intents.find(source == incoming ? owner : incoming);
+                if (other == intents.end() || now >= other->second.until || other->second.seat != p ||
+                    other->second.viewer != incoming)
+                    return;
+                auto transfer = deliveries.find(incoming);
+                if (transfer == deliveries.end() || !transfer->second.admitted ||
+                    transfer->second.sent.epoch != cursor.epoch)
+                    return;
+                intents.clear();
+                hub->approved_swap = {{p, incoming}};
+                std::fprintf(stderr, "[rotation] mutual request seat=%u frame=%u\n", p, confirmed());
+                return;
+            }
             const auto item = std::pair{p, incoming};
             if (hub->swap_requests.size() < MaximumMembers &&
                 std::find(hub->swap_requests.begin(), hub->swap_requests.end(), item) == hub->swap_requests.end())
@@ -1410,8 +2052,14 @@ struct PartyRuntime::Impl {
             break;
         case Msg::OfferAck: {
             const auto transfer = r.n();
+            if (providing && from_host && r.b.size() - r.pos == 4) {
+                const auto offset = std::uint32_t(r.n(4));
+                if (auto d = deliveries.find(host); d != deliveries.end() && d->second.stream() == transfer)
+                    outstanding.erase(offset);
+                return;
+            }
             r.end();
-            if (server())
+            if (server() || (providing && from_host))
                 if (auto d = deliveries.find(source);
                     d != deliveries.end() && d->second.sender.offer().transfer == transfer && !d->second.accepted) {
                     d->second.accepted = true;
@@ -1425,12 +2073,14 @@ struct PartyRuntime::Impl {
             const auto transfer = r.n();
             const auto at = r.at();
             r.end();
-            if (server())
-                if (auto d = deliveries.find(source);
-                    d != deliveries.end() && d->second.sender.offer().transfer == transfer && d->second.admitted &&
-                    at.epoch == d->second.sent.epoch && at.frame >= d->second.sent.frame &&
-                    at.frame <= d->second.queued.frame && feed.covers(at))
+            if (server() || (providing && from_host))
+                if (auto d = deliveries.find(source); d != deliveries.end() && d->second.stream() == transfer &&
+                                                      d->second.admitted && at.epoch == d->second.sent.epoch &&
+                                                      at.frame >= d->second.sent.frame &&
+                                                      at.frame <= d->second.queued.frame && feed.covers(at)) {
+                    d->second.awaiting_ack = false;
                     d->second.sent = at;
+                }
             break;
         }
         case Msg::Progress: {
@@ -1454,14 +2104,26 @@ struct PartyRuntime::Impl {
                 .n(roster.snapshot().controls[owner].generation)
                 .n(received_next[owner], 4);
             send(source, Msg::InputReceipt, receipt.b, launch.development ? Lane::Control : Lane::Realtime);
+            const auto retry = repair_period(source);
             if (!launch.development) {
+                // A receiver can author ahead of the simulation. Only its
+                // receipts from other racers can demonstrate a stalled stream.
+                std::uint32_t remote = 0;
+                if (launch.player_count == RacingPorts && phase == Phase::Running && !world.in_menu() &&
+                    !world.requires_confirmed_tick())
+                    for (unsigned p = 0; p < launch.player_count; ++p)
+                        if (p != owner)
+                            remote = std::max(remote, have[p]);
                 for (unsigned port = 0; port < launch.player_count; ++port)
-                    if (port != owner)
-                        repair_live(source, port, have[port], repair_period(source));
+                    if (port != owner) {
+                        const auto next = std::min(remote, received_next[port]);
+                        const bool blocked = have[port] == at.frame && next &&
+                                             dkr::online_stability::beyond_redundancy(have[port], next - 1);
+                        repair_live(source, port, have[port], retry, blocked);
+                    }
                 break;
             }
             unsigned sent = 0;
-            const auto retry = repair_period(source);
             for (const auto& [id, value] : inputs)
                 if ((launch.development || id.second != owner) && id.first >= have[id.second] &&
                     id.first < std::uint64_t(have[id.second]) + 8 && sent < 32 &&
@@ -1570,7 +2232,10 @@ struct PartyRuntime::Impl {
                 racers(Msg::LiveInputs, bytes, Lane::Realtime);
             else {
                 send(host, Msg::LiveInputs, bytes, Lane::Realtime);
-                if (local_admission)
+                // A guest can disappear after reaching one peer but before
+                // the host. Never predict a permanent fork in the input ledger.
+                // For Adventure, consume the authority's normal live relay only.
+                if (local_admission || private_adventure())
                     return;
                 for (auto id : required())
                     if (id != local && id != host) {
@@ -1622,9 +2287,19 @@ struct PartyRuntime::Impl {
         repair_times[id] = observed_now;
         return true;
     }
-    void repair_live(MemberId destination, unsigned owner, std::uint32_t first, std::chrono::milliseconds period) {
+    void repair_live(MemberId destination, unsigned owner, std::uint32_t first, std::chrono::milliseconds period,
+                     bool blocked = false) {
         first = std::max(first, base);
         if (first >= freeze || owner >= launch.player_count)
+            return;
+        // Both maps are ordered by frame. Include newer entries after a
+        // gap because they can still need repair. Use a wide exclusive
+        // bound to avoid wrapping near the end of the epoch.
+        auto end = inputs.empty() ? std::uint64_t{0} : std::uint64_t{inputs.rbegin()->first.first} + 1;
+        if (owner == port() && !local_history.empty())
+            end = std::max(end, std::uint64_t{local_history.rbegin()->first} + 1);
+        end = std::min({end, std::uint64_t{freeze}, std::uint64_t{first} + 128});
+        if (first >= end)
             return;
         dkr::online_stability::LiveInputs batch;
         batch.controls = controls;
@@ -1645,8 +2320,7 @@ struct PartyRuntime::Impl {
         // stale RTT estimate must not repeatedly select only the same first
         // eight frames while later missing inputs wait for a round trip.
         for (unsigned retry = 0; retry < 2 && sent < 8; ++retry) {
-            for (unsigned i = 0; i < 128 && sent < 8 && std::uint64_t(first) + i < freeze; ++i) {
-                const auto frame = first + i;
+            for (auto frame = first; sent < 8 && frame < end; ++frame) {
                 PortInput value;
                 if (const auto at = inputs.find({frame, owner}); at != inputs.end())
                     value = at->second.first;
@@ -1654,8 +2328,13 @@ struct PartyRuntime::Impl {
                     value = local_history.at(frame).input;
                 else
                     continue;
+                // A spike can inflate the measured RTT above a second. For a
+                // proven gap blocking confirmation beyond live redundancy,
+                // use the normal minimum age on the first batch only. Keep
+                // the full RTT interval on retries and all later batches.
+                const auto age = blocked && !retry && frame - first < 8 ? std::chrono::milliseconds(100) : period;
                 if (repair_times.contains({destination, owner, frame}) != bool(retry) ||
-                    !repair_due(destination, owner, frame, period))
+                    !repair_due(destination, owner, frame, age))
                     continue;
                 if (batch.count && frame != batch.first + batch.count)
                     flush();
@@ -1672,8 +2351,22 @@ struct PartyRuntime::Impl {
         }
     }
     void service_inputs(Clock::time_point now) {
-        if (server() || !driver || now < proof_at)
+        if (server() || !driver)
             return;
+        if (now < proof_at) {
+            if (launch.development || phase != Phase::Running || launch.player_count != RacingPorts ||
+                port() >= launch.player_count || proof_at - now > std::chrono::milliseconds(67))
+                return;
+            bool hole = false;
+            for (unsigned p = 0; p < launch.player_count; ++p)
+                if (p != port() && have_live[p] &&
+                    dkr::online_stability::beyond_redundancy(received_next[p], newest_live[p])) {
+                    hole = true;
+                    break;
+                }
+            if (!hole)
+                return;
+        }
         const auto repair_lane = launch.development ? Lane::Control : Lane::Realtime;
         Write proof;
         proof.n(controls).at({cursor.epoch, confirmed()});
@@ -1728,6 +2421,7 @@ struct PartyRuntime::Impl {
             if (result == ex::PreparationStep::Pending)
                 return;
             ++cursor.epoch;
+            retired_drivers.begin_scene();
             cursor.frame = 0;
             driver.reset();
             offset.reset();
@@ -1777,6 +2471,184 @@ struct PartyRuntime::Impl {
             release(cursor);
         }
     }
+    void restore_driver(unsigned p, unsigned retired, Cursor at) {
+        neutral[p] = false;
+        retired_drivers.active &= ~(1U << p);
+        retired_drivers.first[p] = 0;
+        leaving[p] = 0;
+        retry_after[p] = {};
+        // A late observer does not receive earlier peer-only departure votes.
+        // Carry the other retired ports over the new, proved checkpoint.
+        for (unsigned q = 0; q < launch.player_count; ++q) {
+            if ((retired & (1U << q)) && !neutral[q]) {
+                neutral[q] = true;
+                retired_drivers.active |= 1U << q;
+            }
+        }
+        neutral_next[p] = at.frame;
+        departure_proofs.clear();
+    }
+    void return_notices(Clock::time_point now) {
+        if (!private_adventure())
+            return;
+        if (!server()) {
+            ReturnOffer request;
+            {
+                std::scoped_lock lock(hub->mutex);
+                // Retry an unanswered choice at most once per second. A new
+                // announcement cannot extend the original five-second consent.
+                auto& pending = hub->requested_recovery;
+                const auto& offer = hub->recovery;
+                const auto& snapshot = hub->party.snapshot();
+                if (!watching() || !hub->local_watching() || hub->stopping || !offer.current(snapshot) ||
+                    now >= offer.expires || offer.epoch != next().epoch) {
+                    pending = hub->recovery = {};
+                    return;
+                }
+                if (!pending.choice)
+                    return;
+                if (offer.choice || !pending.current(snapshot) || now >= pending.expires ||
+                    pending.port != offer.port || pending.epoch != offer.epoch || pending.lease != offer.lease ||
+                    pending.generation != offer.generation || (pending.choice == 2 && !offer.race)) {
+                    pending = {};
+                    return;
+                }
+                if (now < next_return_notice)
+                    return;
+                request = pending;
+                next_return_notice = now + std::chrono::seconds(1);
+            }
+            Write body;
+            body.n(request.port, 1).n(request.lease).n(request.epoch).n(request.generation).n(request.choice, 1);
+            send(host, Msg::ReturnChoice, body.b);
+            return;
+        }
+        if (now < next_return_notice || !hosted_adventure() || !vacancy_mask(neutral) || vote || deliveries.empty())
+            return;
+        next_return_notice = now + std::chrono::seconds(2);
+        const auto current = world.scene_view();
+        const bool race = !current.menu && current.race_type == 0 && current.level > 0;
+        std::scoped_lock lock(hub->mutex);
+        const auto generation = hub->party.snapshot().generation;
+        if (hub->stopping || generation != roster.snapshot().generation)
+            return;
+        for (const auto& [id, delivery] : deliveries) {
+            if (!delivery.admitted || delivery.sent.epoch != cursor.epoch || !hub->peer(id))
+                continue;
+            for (unsigned p = 0; p < launch.player_count; ++p) {
+                if (!neutral[p] || !hub->departed[p])
+                    continue;
+                const auto claim = hub->returns.eligible(hub->party, p, id, hub->room_id, hub->launch_serial);
+                if (!claim || claim->previous != hub->departed[p])
+                    continue;
+                const auto pending = hub->returns.pending(hub->party, p, hub->room_id, hub->launch_serial);
+                const bool ready =
+                    pending && hub->returns.ready(hub->party, p, hub->room_id, hub->launch_serial, cursor.epoch);
+                Write body;
+                body.n(p, 1)
+                    .n(claim->generation)
+                    .n(cursor.epoch)
+                    .n(generation)
+                    .n(race, 1)
+                    .n(!pending ? 0
+                       : ready  ? 1
+                                : 2,
+                       1);
+                send(id, Msg::ReturnOfferView, body.b);
+                break;
+            }
+        }
+    }
+    // Cut over only after baseline admission, history approval and explicit choice.
+    void consider_return(Clock::time_point now) {
+        if (!server() || !hosted_adventure() || vote || !vacancy_mask(neutral) || driver->scene_boundary_pending() ||
+            driver->correcting())
+            return;
+        std::scoped_lock lock(hub->mutex);
+        if (hub->stopping || hub->party.snapshot().generation != roster.snapshot().generation)
+            return;
+        for (unsigned p = 0; p < launch.player_count; ++p) {
+            if (!neutral[p] || now < retry_after[p] || !(retired_drivers.mask(confirmed()) & (1U << p)))
+                continue;
+            const auto claim = hub->returns.ready(hub->party, p, hub->room_id, hub->launch_serial, cursor.epoch);
+            if (!claim || hub->departed[p] != claim->previous || !hub->peer(claim->incoming))
+                continue;
+            const auto d = deliveries.find(claim->incoming);
+            if (d == deliveries.end() || !d->second.admitted || d->second.sent.epoch != cursor.epoch ||
+                (confirmed() > d->second.sent.frame && confirmed() - d->second.sent.frame > 90))
+                continue;
+            begin_swap(p, claim->incoming, now);
+            if (swap) {
+                restoring = claim;
+                return_wait.reset();
+                retry_after[p] = now + std::chrono::seconds(15);
+                text = "Synchronising returning racer";
+            }
+            break;
+        }
+    }
+    void commit_return(Clock::time_point now) {
+        const auto claim = *restoring;
+        // Every surviving racer has already frozen and checked the same digest.
+        // A transport ACK, follower position or timeout is never a vote.
+        if (!viewer_proof) {
+            if (!return_wait)
+                return_wait = now;
+            if (now - *return_wait > std::chrono::milliseconds(750))
+                cancel_swap();
+            return;
+        }
+        if (!held || *viewer_proof != frozen.at(local) || signature(*held) != *viewer_proof ||
+            held->next != Cursor{cursor.epoch, freeze} || controls == UINT64_MAX || vote) {
+            cancel_swap();
+            return;
+        }
+        const auto at = held->next;
+        const auto p = claim.port;
+        std::string error;
+        {
+            std::scoped_lock lock(hub->mutex);
+            if (hub->stopping || !hub->running || hub->party.snapshot().generation != roster.snapshot().generation ||
+                hub->returns.pending(hub->party, p, hub->room_id, hub->launch_serial) != restoring ||
+                hub->departed[p] != claim.previous || !neutral[p] || !hub->peer(claim.incoming)) {
+                cancel_swap();
+                return;
+            }
+            auto next_roster = returned_roster(hub->party, p, claim.incoming, at);
+            if (!next_roster || !hub->party.replace_verified(std::move(*next_roster), error)) {
+                cancel_swap();
+                return;
+            }
+            if (!roster.replace_verified(hub->party.snapshot(), error))
+                throw std::runtime_error(error);
+            hub->departed[p] = 0;
+            hub->returns.complete(p);
+        }
+        restore_driver(p, vacancy_mask(neutral) & ~(1U << p), at);
+        held->control_generation = ++controls;
+        encoded.reset();
+        // Keep only readers already admitted on the continuous confirmed
+        // stream. New or recovering readers still require a fresh checkpoint.
+        const bool continuous = !encoding.valid() && !encode_pending && feed.next() == at &&
+                                feed.baseline(*held, true) == FeedResult::Accepted;
+        deliveries.erase(claim.previous);
+        deliveries.erase(claim.incoming);
+        needing.erase(claim.incoming);
+        needing.erase(claim.previous);
+        for (const auto& m : roster.snapshot().members) {
+            if (m.role != Role::Spectator)
+                continue;
+            auto d = deliveries.find(m.id);
+            if (!continuous || d == deliveries.end() || !d->second.admitted || !d->second.ready_for_frames() ||
+                !feed.covers(d->second.sent) || !feed.covers(d->second.queued))
+                needing.insert(m.id);
+        }
+        if (!continuous) {
+            feed.clear();
+            encode(*held);
+        }
+        release(at);
+    }
     void begin_swap(unsigned p, MemberId incoming, Clock::time_point now) {
         const auto* target = roster.find(incoming);
         if (!server() || phase != Phase::Running || !driver || p >= launch.player_count || !target ||
@@ -1785,12 +2657,25 @@ struct PartyRuntime::Impl {
         // Input authoring is at most 48 ahead of the driver. Freeze beyond all
         // authored input, then admit NO sample at/after that exact cutover.
         const auto head = next().frame;
-        if (head > UINT32_MAX - 80)
+        // A just-admitted viewer can be several hundred confirmed inputs
+        // behind. Schedule the vote further ahead while drivers keep racing.
+        // Frame ACKs only inform timing. They never replace a state proof.
+        unsigned lead = 64;
+        if (auto it = deliveries.find(incoming); it != deliveries.end() && it->second.admitted) {
+            const auto sent = it->second.sent;
+            if (sent.epoch == cursor.epoch && head > sent.frame && head - sent.frame > 30)
+                lead += 2U * std::min(208U, head - sent.frame);
+        }
+        if (head > UINT32_MAX - lead - 16)
             throw std::runtime_error("Party frame cursor exhausted.");
-        freeze = head + 64;
+        viewer_proof.reset();
+        full_transfer = false;
+        freeze = head + lead;
+        std::fprintf(stderr, "[rotation] approaching seat=%u head=%u lead=%u\n", p, head, lead);
         swap = {{p, incoming}};
         phase = Phase::Freeze;
         phase_at = now;
+        seat_deadline.start(now, confirmed());
         frozen.clear();
         Write w;
         w.at({cursor.epoch, freeze}).n(p, 1).n(incoming);
@@ -1821,6 +2706,10 @@ struct PartyRuntime::Impl {
                 if (d != proof)
                     throw std::runtime_error("Player swap stopped because peers disagree on the confirmed race.");
             }
+            if (restoring) {
+                commit_return(now);
+                return;
+            }
             std::string e;
             {
                 std::scoped_lock lock(hub->mutex);
@@ -1842,11 +2731,21 @@ struct PartyRuntime::Impl {
             phase = Phase::SwapReady;
             phase_at = now;
             prepared.clear();
-            // Existing racers already proved this exact state. The incoming
-            // spectator must transactionally admit the same checkpoint first.
             update_hub();
-            needing.insert(swap->second);
-            encode(*held);
+        }
+        if (phase == Phase::SwapReady && server() && !full_transfer) {
+            // Only a matching proof from the chosen, authenticated spectator
+            // at this exact confirmed boundary substitutes for a full transfer.
+            if (viewer_proof && *viewer_proof == frozen.at(local)) {
+                prepared.insert(swap->second);
+                std::fprintf(stderr, "[rotation] confirmed playback matched frame=%u\n", freeze);
+            } else if (viewer_proof || now - phase_at >= std::chrono::milliseconds(1650)) {
+                full_transfer = true;
+                needing.insert(swap->second);
+                encode(*held);
+                std::fprintf(stderr, "[rotation] full admission required frame=%u proof-received=%u\n", freeze,
+                             unsigned(bool(viewer_proof)));
+            }
         }
         if (phase == Phase::SwapReady && server() && prepared.contains(swap->second)) {
             std::string e;
@@ -1866,6 +2765,23 @@ struct PartyRuntime::Impl {
             held->control_generation = controls;
             encoded.reset();
             feed.clear();
+            // The departing driver is now a spectator. Re-subscribe them at
+            // this confirmed cutover even if they retained the exact world.
+            // A scene change or replacement feed must also reach other viewers.
+            for (const auto& m : roster.snapshot().members)
+                if (m.id != local && m.role == Role::Spectator)
+                    needing.insert(m.id);
+            needing.erase(pending.incoming);
+            if (pending.outgoing != local && frozen.contains(pending.outgoing) &&
+                frozen.at(pending.outgoing) == frozen.at(local)) {
+                auto& d = deliveries[pending.outgoing];
+                d = {};
+                d.continuing = controls;
+                d.offered = d.accepted = d.admitted = d.awaiting_ack = true;
+                d.sent = d.queued = held->next;
+                d.progress = Clock::now();
+                needing.erase(pending.outgoing);
+            }
             encode(*held);
             release(held->next);
         }
@@ -1884,6 +2800,8 @@ struct PartyRuntime::Impl {
         for (const auto& m : roster.snapshot().members)
             if (m.id != local)
                 send(m.id, Msg::Cancel);
+        restoring.reset();
+        return_wait.reset();
         swap.reset();
         freeze = UINT32_MAX;
         frozen.clear();
@@ -1903,6 +2821,7 @@ struct PartyRuntime::Impl {
             return false;
         }
         PartySnapshot latest;
+        leaving.fill(0);
         std::optional<std::pair<unsigned, MemberId>> request, approval;
         bool cancel = false;
         {
@@ -1911,20 +2830,76 @@ struct PartyRuntime::Impl {
                 error.clear();
                 return false;
             }
-            latest = hub->party.snapshot();
+            // The transport publishes a new generation on every roster edit.
+            // Avoid copying sixteen member names and handover lists every poll.
+            if (!official_eight() || hub->party.snapshot().generation > roster.snapshot().generation)
+                latest = hub->party.snapshot();
             request = std::exchange(hub->requested_swap, {});
             approval = std::exchange(hub->approved_swap, {});
             cancel = std::exchange(hub->cancel_swap, false);
+            if (server())
+                leaving = hub->departed;
+        }
+        // Prove one boundary at a time, starting with the first missing
+        // input. A seat with an earlier gap would stall a later proof.
+        std::optional<unsigned> first_gap;
+        for (unsigned p = 0; p < leaving.size(); ++p) {
+            if (!leaving[p] || retired_port(p))
+                continue;
+            if (!left_session(leaving[p]) || p >= launch.player_count ||
+                roster.snapshot().controls[p].member != leaving[p])
+                throw std::runtime_error("A departing racer no longer owns this controller.");
+            if (!first_gap || received_next[p] < received_next[*first_gap])
+                first_gap = p;
+        }
+        if (first_gap && restoring)
+            cancel_swap();
+        if (!first_gap)
+            departure_deadline.reset();
+        else if (!vote)
+            propose_departure(*first_gap, leaving[*first_gap], now);
+        if (launch.adventure && !local_admission && (first_gap || vote || vacancy_mask(neutral))) {
+            request.reset();
+            approval.reset();
         }
         // Transport admission may add/remove watchers, but cannot silently
         // change the four racing leases. Only an agreed runtime Go can do so.
         if (latest.generation > roster.snapshot().generation && latest.controls == roster.snapshot().controls) {
+            intents.clear();
             const bool lost = swap && roster.snapshot().handover && !latest.handover;
             if (!roster.replace_verified(std::move(latest), error))
                 return false;
             if (lost)
                 cancel_swap();
         }
+        // A departed viewer can disappear before propose() creates a
+        // handover. The verified roster already knows that the target left.
+        // Release the approach without waiting for the now useless vote.
+        if (server() && phase == Phase::Freeze && swap && !roster.find(swap->second)) {
+            std::fprintf(stderr, "[rotation] incoming viewer left seat=%u target=%u\n", swap->first, freeze);
+            cancel_swap();
+        }
+#ifdef DKR_ISOLATED_ROTATION_TEST
+        // QA clients use the ordinary request packet. No synthetic votes, state, or acknowledgements.
+        if (!server() && std::getenv("DKR_OWNED_CHECK_LOCAL_SIGNAL") && std::getenv("QA_ROTATE") &&
+            next().epoch == 92 && next().frame >= 540 && !request) {
+            static thread_local bool asked = false;
+            const unsigned test_seat = std::getenv("QA_WEB_SEAT") ? launch.player_count - 1 : 0;
+            if (!asked && (watching() || port() == test_seat)) {
+                for (const auto& m : roster.snapshot().members) {
+                    if (m.id == host || m.role != Role::Spectator || (watching() && m.id != local))
+                        continue;
+                    if (!watching() && std::getenv("QA_VIEW_ONLY"))
+                        break;
+                    party_request_swap(key, test_seat, m.id);
+                    asked = true;
+                    std::fprintf(stderr, "[rotation] test request viewer=%u frame=%u\n", unsigned(watching()),
+                                 confirmed());
+                    break;
+                }
+            }
+        }
+#endif
         if (request) {
             Write w;
             w.n(request->first, 1).n(request->second);
@@ -1934,6 +2909,10 @@ struct PartyRuntime::Impl {
                 message(local, envelope.b, now);
             } else
                 send(host, Msg::Swap, w.b);
+        }
+        if (!first_gap) {
+            return_notices(now);
+            consider_return(now);
         }
         if (approval)
             begin_swap(approval->first, approval->second, now);
@@ -2001,6 +2980,23 @@ struct PartyRuntime::Impl {
             hello_at = now + std::chrono::seconds(2);
         }
         if (!simulating()) {
+            if (draining_previous_scene) {
+                // Replay at most one already accepted tick. No new feed, votes,
+                // or controller actions can attach to the retiring epoch.
+                const auto& tail = playback.view();
+                std::string reason;
+                if (tail.next.epoch < cursor.epoch && tail.queued && tail.phase == PlaybackPhase::Watching &&
+                    playback.pulse(now, reason) != Work::Failed && tail.queued &&
+                    tail.phase == PlaybackPhase::Watching) {
+                    text = "Watching the finish";
+                    return true;
+                }
+                std::fprintf(stderr, "[spectator][tail] epoch=%llu next=%u queued=%zu failed=%u\n",
+                             static_cast<unsigned long long>(tail.next.epoch), tail.next.frame, tail.queued,
+                             unsigned(!reason.empty()));
+                draining_previous_scene = false;
+                playback.request_resync("Loading the confirmed race");
+            }
             if (!receiving && !decoding.valid()) {
                 if (!buffered.empty() && playback.view().phase != PlaybackPhase::WaitingForBaseline) {
                     std::vector<ConfirmedFrame> batch;
@@ -2031,7 +3027,20 @@ struct PartyRuntime::Impl {
                     send(host, Msg::FrameAck, ack.b);
                 }
                 const auto simulated_before = playback.view().simulated;
-                const auto work = playback.pulse(now, error);
+                const bool approaching = phase == Phase::Freeze && swap && swap->second == local &&
+                                         playback.view().next.epoch == cursor.epoch && !frozen.contains(local);
+                const auto work = approaching ? playback.approach_cutover(now, error) : playback.pulse(now, error);
+                if (approaching && work == Work::Ready && playback.view().next == Cursor{cursor.epoch, freeze} &&
+                    world.confirmed_count() == freeze && !playback.needs_baseline()) {
+                    ready(capture(playback.view().next));
+                    frozen[local] = signature(*held);
+                    if (coordinator_viewer) {
+                        Write proof;
+                        proof.at(playback.view().next).data(frozen.at(local));
+                        send(host, Msg::Frozen, proof.b);
+                    }
+                    std::fprintf(stderr, "[rotation] confirmed spectator reached frame=%u\n", freeze);
+                }
                 if (work == Work::Failed) {
                     const auto at = playback.view().received;
                     const bool retry = observer_retry.failed(at.epoch);
@@ -2054,6 +3063,12 @@ struct PartyRuntime::Impl {
                     const auto at = playback.view().next;
                     if (observer_render_epoch != at.epoch) {
                         observer_render_epoch = at.epoch;
+                        // Late viewers did not receive the original Go. Enable
+                        // their ordinary spectator controls only after a real
+                        // confirmed frame has advanced on their admitted world.
+                        std::scoped_lock lock(hub->mutex);
+                        if (hub->enabled && hub->admitted && !hub->stopping && watching())
+                            hub->running = true;
                         std::fprintf(stderr, "[spectator][playback] first-frame epoch=%llu frame=%u\n",
                                      static_cast<unsigned long long>(at.epoch), at.frame - 1);
                     }
@@ -2096,13 +3111,19 @@ struct PartyRuntime::Impl {
         const auto before = next();
         const auto was_confirmed = confirmed();
         bool replayed = false;
+        bool omitted_picture = false;
+        const bool official = official_eight();
+        bool measure_picture = false;
+        Clock::time_point picture_started{};
         if (phase == Phase::Running || phase == Phase::Freeze) {
-            const bool dynamic = dkr::online_stability::control(key)->identity().dynamic;
+            const bool ordinary_dynamic = !official && dkr::online_stability::control(key)->identity().dynamic;
             live_delay.local_owner(port());
             live_delay.pulse(cursor.epoch, controls, next().frame,
                              phase != Phase::Running || driver->scene_boundary_pending(), delay_network_wait, now,
                              driver->missing_input_mask(),
                              world.requires_confirmed_tick() || last_step == ex::Step::WaitingForConfirmedInput);
+            // pulse already obtained the current route snapshot under the lock.
+            const bool dynamic = official ? live_delay.dynamic() : ordinary_dynamic;
             if (const auto clock = live_delay.take_host_clock())
                 peer_clock.observe_frontier(clock->frame, clock->rtt_ms, schedule_now - (now - clock->received));
             if (!live_delay.capture(
@@ -2115,19 +3136,39 @@ struct PartyRuntime::Impl {
             // to deliver the input before the other end predicts this tick.
             // This only advances the send deadline. Never advance the
             // simulation early, add lead to manual timing or rewrite a sample.
-            const bool responsive = dynamic && !lead && phase == Phase::Running && !world.requires_confirmed_tick() &&
-                                    !world.scene_view().menu;
-            const bool early =
-                responsive && schedule_now + dkr::online_stability::capture_margin(local_admission) >= next_tick;
+            const bool responsive =
+                dynamic && !lead && phase == Phase::Running && !world.requires_confirmed_tick() && !world.in_menu();
+            // An observer host also forwards all racing inputs. Use the same
+            // bounded transmit margin as a coordinator on these two-hop routes.
+            const bool via_authority = local_admission || (roster.find(host) && !roster.find(host)->port);
+            // A two-hop race can still lose its lead to retransmits and
+            // corrections after the first five seconds. Keep the existing
+            // sub-tick send margin without advancing the race clock.
+            const bool live_grid =
+                launch.player_count == RacingPorts && race_clock && !launch.development && port() < launch.player_count;
+            // A player host can spend a whole deadline correcting remote taps. Keep publishing the next
+            // due sample at the live frontier even if the rollback cursor is revisiting an older tick.
+            const bool buffered = (local_admission || live_grid) && dynamic && lead && phase == Phase::Running &&
+                                  !driver->scene_boundary_pending() && !world.requires_confirmed_tick() &&
+                                  !world.in_menu();
+            const bool early = (responsive || buffered) &&
+                               schedule_now + dkr::online_stability::capture_margin(via_authority) >= next_tick;
             const bool sample_due = !dynamic || early || schedule_now >= next_tick || delay_fill ||
                                     lead == dkr::online_stability::MaximumDelay;
             if (sample_due && port() < launch.player_count) {
                 // Replaying an old tick does not move the next input deadline.
                 // Only author the due racing sample, never advance the replay
                 // cursor or apply the early transit margin to a rewound input.
-                const bool due_during_replay = responsive && !launch.development && schedule_now >= next_tick &&
-                                               driver->correcting() && !driver->scene_boundary_pending();
-                const auto limit = due_during_replay ? live_delay.clock_frontier() : std::uint64_t(before.frame) + lead;
+                const bool due_during_replay = (responsive || buffered) && !launch.development &&
+                                               schedule_now >= next_tick && driver->correcting() &&
+                                               !driver->scene_boundary_pending();
+                auto limit = dkr::online_stability::sample_deadline(before.frame, live_delay.clock_frontier(), lead,
+                                                                    due_during_replay);
+                if (live_grid && (responsive || buffered) && !driver->scene_boundary_pending() &&
+                    schedule_now > next_tick) {
+                    limit += dkr::online_stability::overdue_samples(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(schedule_now - next_tick));
+                }
                 while (authored < freeze && authored <= limit && authored - before.frame < 32) {
                     auto value = input;
                     {
@@ -2144,13 +3185,68 @@ struct PartyRuntime::Impl {
             // neither joins nor downloads can suppress a new racing tick.
             service_neutral(now);
             bool advance = schedule_now >= next_tick && next().frame < freeze;
+            if (!advance && live_grid && dynamic && phase == Phase::Running && driver->correcting() &&
+                !driver->scene_boundary_pending() && !world.requires_confirmed_tick() && !world.in_menu()) {
+                unsigned trailing = 0;
+                for (unsigned p = 0; p < launch.player_count; ++p)
+                    trailing += p != port() && received_next[p] < before.frame;
+                const auto due = schedule_now + (std::max(Clock::now(), now) - now);
+                if (correction_batch.collect(before.frame, confirmed(), trailing, due, next_tick)) {
+                    // Input capture and transport have already run. Poll again
+                    // on the normal paced path. Do not create a missing input.
+                    pacing.reason(dkr::online_stability::Pause::Pacing);
+                    return true;
+                }
+            }
             const auto run_step = [&] {
+                // Preserve the last picture before the vote even when late.
+                const bool budgeted =
+                    picture_budget.eligible(launch.player_count, launch.development, local_admission, watching()) &&
+                    advance && live_pacing(1) && !driver->correcting() && !driver->scene_boundary_pending() &&
+                    !world.requires_confirmed_tick() && !world.in_menu() && next().frame >= (official ? 1U : 3U);
+                const bool late = schedule_now >= next_tick + Tick / 3;
+                const bool near_deadline = schedule_now >= next_tick + Tick / 6;
+                // A network delay alone does not justify degrading a smaller
+                // party's picture. Require measured local pressure first.
+                const bool pressure = launch.player_count == RacingPorts || picture_budget.expensive();
+                bool omit =
+                    picture_budget.omit(budgeted, pressure && (late || (near_deadline && picture_budget.expensive())));
+                if (official && budgeted) {
+                    // Packet handling and a preceding correction can consume the
+                    // deadline after schedule_now was sampled. Include both.
+                    picture_started = Clock::now();
+                    const auto due = schedule_now + (std::max(picture_started, now) - now);
+                    const auto behind = std::chrono::duration_cast<std::chrono::microseconds>(due - next_tick).count();
+                    const auto gap = peer_clock.error(next().frame, due);
+                    const bool trailing = gap && *gap > 2.5 && peer_clock.age_ms(due) <= 600;
+                    omit = official_draw.omit(std::uint64_t(std::max<std::int64_t>(0, behind)), trailing);
+                }
+                dkr::runtime::online_presentation::PictureScope picture_scope(omit);
                 const auto began = Clock::now();
+                if (live_grid && budgeted && !watching() && phase == Phase::Running)
+                    driver->prepare_outage_reserve();
+                const bool playing = phase == Phase::Running && !launch.development && !watching() &&
+                                     !world.requires_confirmed_tick() && !world.in_menu();
+                dkr::online_stability::tap::Scope throttle_scope(playing ? unsigned(port()) : 8U);
                 const auto result = driver->step(advance);
                 const auto cost =
                     std::uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count());
                 live_delay.work(cost, result == ex::Step::Replayed, next().frame ? next().frame - 1 : 0,
                                 result == ex::Step::Replayed || result == ex::Step::Advanced);
+                if (result == ex::Step::Advanced) {
+                    dkr::runtime::online_presentation::forward_ticks.fetch_add(1, std::memory_order_relaxed);
+                    measure_picture = official && budgeted;
+                    omitted_picture = omit;
+                    picture_budget.advanced(budgeted, omit, cost);
+                    if (picture_budget.samples >= 180) {
+                        auto& stats = picture_budget;
+                        std::fprintf(stderr, "[party][pictures] frames=%u drawn=%u draw-us=%llu plain-us=%llu\n",
+                                     stats.samples, stats.drawn, (unsigned long long)stats.draw_us,
+                                     (unsigned long long)stats.plain_us);
+                        stats.samples = stats.drawn = 0;
+                        stats.draw_us = stats.plain_us = 0;
+                    }
+                }
                 step_us += cost;
                 max_step_us = std::max(max_step_us, cost);
                 ++steps;
@@ -2165,9 +3261,13 @@ struct PartyRuntime::Impl {
             // tick before draining another batch of remote corrections.
             // Never replace a transmitted sample, advance a rewound cursor
             // or use a wall-clock reading on a supplied simulation timeline.
-            if (replayed && responsive && !launch.development && !driver->correcting() &&
+            // With a positive lead, the next sample is often already in
+            // the queue. Service that deadline too, without sampling twice.
+            const bool pending_race_tick =
+                (official || live_grid) && dynamic && phase == Phase::Running && next().frame < authored;
+            if (replayed && (responsive || pending_race_tick) && !launch.development && !driver->correcting() &&
                 !driver->scene_boundary_pending() && next().frame < freeze && next().frame <= authored &&
-                port() < launch.player_count && !world.requires_confirmed_tick() && !world.scene_view().menu) {
+                port() < launch.player_count && !world.requires_confirmed_tick() && !world.in_menu()) {
                 if (!advance && race_clock) {
                     const auto finished = Clock::now();
                     if (race_clock->crossed(schedule_now, next_tick, now, finished)) {
@@ -2201,15 +3301,18 @@ struct PartyRuntime::Impl {
                 throw std::runtime_error(driver->error());
             state_check_pulse(now);
             if (step == ex::Step::Advanced) {
-                const bool racing =
-                    phase == Phase::Running && !world.requires_confirmed_tick() && !world.scene_view().menu;
+                const bool racing = phase == Phase::Running && !world.requires_confirmed_tick() && !world.in_menu();
                 auto period = Tick;
                 if (!server() && racing) {
                     const bool direct = responsive && !local_admission && !live_delay.host_lead();
                     period = direct ? peer_clock.direct_period(next().frame, schedule_now)
-                                    : peer_clock.period(next().frame, schedule_now);
+                                    : peer_clock.period(next().frame, schedule_now, local_admission && dynamic);
                 }
-                next_tick = std::max(next_tick + period, schedule_now - Tick * 2);
+                // Desktop and browser peers can briefly lose a timeslice under
+                // contention. Repay up to four ticks only during active eight-
+                // racer driving. Each tick still samples and confirms as usual.
+                const auto backlog = racing && launch.player_count == RacingPorts ? 4 : 2;
+                next_tick = std::max(next_tick + period, schedule_now - Tick * backlog);
                 if (!server() && racing && now >= clock_report_at) {
                     clock_report_at = now + std::chrono::seconds(5);
                     std::fprintf(
@@ -2254,8 +3357,8 @@ struct PartyRuntime::Impl {
                     send(host, Msg::Scene, w.b);
                 }
             }
-            if (server() && !needing.empty() && !encoding.valid() && !current_checkpoint() && phase == Phase::Running &&
-                !driver->correcting() && !driver->scene_boundary_pending()) {
+            if ((server() || providing) && !needing.empty() && !encoding.valid() && !current_checkpoint() &&
+                phase == Phase::Running && !driver->correcting() && !driver->scene_boundary_pending()) {
                 const Cursor at{cursor.epoch, confirmed()};
                 if (at == next())
                     encode(capture(at), true);
@@ -2275,8 +3378,13 @@ struct PartyRuntime::Impl {
         }
         scene_step(now);
         swap_step(now);
-        if (swap && now - phase_at > std::chrono::seconds(30))
+        if (swap && server() &&
+            (phase == Phase::Freeze && driver ? seat_deadline.expired(now, confirmed())
+                                              : now - phase_at > std::chrono::seconds(30))) {
+            std::fprintf(stderr, "[rotation] timed out phase=%u target=%u confirmed=%u\n", unsigned(phase), freeze,
+                         confirmed());
             cancel_swap();
+        }
         if ((phase == Phase::SceneVote || phase == Phase::ScenePrepare || phase == Phase::SceneReady) &&
             now - phase_at > std::chrono::seconds(120))
             throw std::runtime_error("Required party scene agreement timed out.");
@@ -2295,13 +3403,15 @@ struct PartyRuntime::Impl {
             // A completed replay can revisit the same displayed tick many
             // times. Give the next natural picture priority when that tick
             // already reached the renderer. A retired, unsubmitted picture
-            // still needs a replacement. Never defer a new forward tick.
+            // still needs a replacement. Never defer the simulation tick.
             const bool stable = after.frame && !driver->correcting() && !driver->scene_boundary_pending() &&
                                 (phase == Phase::Running || phase == Phase::Freeze);
-            bool publish = stable && (after != before || replayed);
+            if (omitted_picture)
+                deferred_picture.reset();
+            bool publish = stable && !omitted_picture && (after != before || replayed);
             if (publish && replayed && phase == Phase::Running) {
                 const auto finished = schedule_now + ((std::max)(Clock::now(), now) - now);
-                const bool racing = !world.requires_confirmed_tick() && !world.scene_view().menu;
+                const bool racing = !world.requires_confirmed_tick() && !world.in_menu();
                 const bool imminent = finished + (after == before ? Tick / 2 : Tick / 8) >= next_tick;
                 if ((after == before && imminent) ||
                     (racing && (imminent || box.already_submitted(after.epoch, after.frame - 1)))) {
@@ -2320,14 +3430,33 @@ struct PartyRuntime::Impl {
                 dkr::online_stability::response::reached(after.epoch, after.frame - 1,
                                                          dkr::online_stability::response::Stage::Publish);
             }
+            if (measure_picture) {
+                const auto finished = Clock::now();
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(finished - picture_started);
+                official_draw.advanced(omitted_picture, std::uint64_t(us.count()));
+                confirmed_pace.observe(after.epoch, confirmed(), finished);
+            } else if (official && (phase != Phase::Running || last_step == ex::Step::Advanced)) {
+                official_draw = {};
+                confirmed_pace.reset();
+            }
             const auto trim = confirmed() > 96 ? confirmed() - 96 : 0;
-            std::erase_if(inputs, [&](const auto& item) { return item.first.first < trim; });
             const auto redundant = authored > 8 ? authored - 8 : base;
             const auto local_trim = server() ? redundant : std::min({confirmed(), host_received, redundant});
-            std::erase_if(local_history, [&](const auto& item) { return item.first < local_trim; });
-            std::erase_if(input_times, [&](const auto& item) { return item.first.first < std::min(trim, local_trim); });
-            std::erase_if(repair_times,
-                          [&](const auto& item) { return std::get<2>(item.first) < std::min(trim, local_trim); });
+            const auto time_trim = std::min(trim, local_trim);
+            // This also runs on idle and replay pulses. Retire the expired
+            // prefix only, preserving every entry at the cutoff and beyond.
+            while (!inputs.empty() && inputs.begin()->first.first < trim)
+                inputs.erase(inputs.begin());
+            while (!local_history.empty() && local_history.begin()->first < local_trim)
+                local_history.erase(local_history.begin());
+            while (!input_times.empty() && input_times.begin()->first.first < time_trim)
+                input_times.erase(input_times.begin());
+            // Repair keys are destination-first. Re-scan only when the
+            // retention cutoff moves. A repair requires a retained input time.
+            if (time_trim > retired_repairs) {
+                std::erase_if(repair_times, [&](const auto& item) { return std::get<2>(item.first) < time_trim; });
+                retired_repairs = time_trim;
+            }
             if (local_history.size() > 128 || inputs.size() > RacingPorts * 160 ||
                 repair_times.size() > RacingPorts * RacingPorts * 160)
                 throw std::runtime_error("Racing receipt history exceeded its bounded window.");
@@ -2408,7 +3537,11 @@ std::uint32_t PartyRuntime::confirmed() const {
     return impl_->confirmed();
 }
 ex::Statistics PartyRuntime::statistics() const {
-    return impl_->driver ? impl_->driver->statistics() : ex::Statistics{};
+    auto stats = impl_->driver ? impl_->driver->statistics() : ex::Statistics{};
+    // Driver-local frame zero after a handover is still mid-race.
+    stats.next_frame = impl_->next().frame;
+    stats.confirmed_frames = impl_->confirmed();
+    return stats;
 }
 std::string PartyRuntime::status() const {
     return impl_->text;
@@ -2417,13 +3550,17 @@ dkr::online_stability::StartProgress PartyRuntime::start_progress() const {
     return impl_->start_progress();
 }
 bool PartyRuntime::replay_ready() const {
-    if (impl_->phase != Impl::Phase::Running || !impl_->driver || impl_->last_step != ex::Step::Replayed)
+    if (!impl_->driver || impl_->last_step != ex::Step::Replayed || !impl_->live_pacing())
         return false;
     // If the last replay tick used up the remaining time and input is not
     // authored yet, poll controls again instead of parking for a millisecond.
     return impl_->driver->correcting() ||
            (impl_->race_clock &&
             impl_->race_clock->crossed(impl_->schedule_now, impl_->next_tick, impl_->observed_now, Clock::now()));
+}
+bool PartyRuntime::forward_due() const {
+    return impl_->driver && impl_->race_clock && impl_->last_step == ex::Step::Advanced && impl_->live_pacing() &&
+           impl_->race_clock->crossed(impl_->schedule_now, impl_->next_tick, impl_->observed_now, Clock::now());
 }
 dkr::online_stability::Pause PartyRuntime::pause_reason() const {
     return impl_->pacing.reason();

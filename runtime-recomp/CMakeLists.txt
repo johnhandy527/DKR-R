@@ -656,6 +656,14 @@ if(DKR_RUNTIME_BUILD_RT64)
         src/hle/rt64_framebuffer.cpp
         src/render/rt64_render_worker.cpp
     )
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/performance-measurements"
+        framebuffer-snapshot-extent
+        "${DKRPORT_ROOT}/patches/rt64/staged/0018-framebuffer-snapshot-extent.patch"
+        src/hle/rt64_framebuffer.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
     if(ANDROID)
         set(DKR_VULKAN_MEASURE_SOURCE "${CMAKE_BINARY_DIR}/generated/android-vulkan-descriptors")
     else()
@@ -674,6 +682,13 @@ if(DKR_RUNTIME_BUILD_RT64)
             "${CMAKE_BINARY_DIR}/generated/performance-vulkan-measurements"
             rt64-vulkan-software-device
             "${DKRPORT_ROOT}/patches/rt64/staged/0017-select-vulkan-cpu-device.patch"
+            src/contrib/plume/plume_vulkan.cpp
+        )
+        dkr_stage_patch(
+            plume
+            "${CMAKE_BINARY_DIR}/generated/rt64-vulkan-software-device"
+            rt64-vulkan-clipped-rectangles
+            "${DKRPORT_ROOT}/patches/rt64/staged/0022-clip-vulkan-rectangles.patch"
             src/contrib/plume/plume_vulkan.cpp
         )
         target_include_directories(plume PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
@@ -1002,20 +1017,15 @@ if(DKR_RUNTIME_BUILD_RT64)
     endif()
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/EnhancedWater.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/HleCommandGuard.cmake")
-    # v1.0.11 renderer changes, applied to the end of the chain above
-    # (derived once from the v1.0.11 build). The render-stability
-    # and present-pacer patches sit on the rollback stages of rt64_state,
-    # rt64_workload_queue and rt64_present_queue, the only chain v1.0.11
-    # shipped; without those stages the renderer keeps its earlier behaviour.
+    # Both renderers install prepared texture replacements. Only rollback
+    # provides the state, framebuffer and queue inputs for the other hunks.
     set(rt64_chain "${CMAKE_BINARY_DIR}/generated/hle-command-guard")
-    set(rt64_texture_chain "${rt64_chain}")
+    set(rt64_texture_chain "${CMAKE_BINARY_DIR}/generated/rt64-render-stability")
+    set(render_stability_patch "${DKRPORT_ROOT}/patches/rt64/staged/0001-render-stability.patch")
+    if(APPLE AND NOT DKR_ENHANCED_WATER)
+        set(render_stability_patch "${DKRPORT_ROOT}/patches/rt64/staged/0006-render-stability-apple.patch")
+    endif()
     if(DKR_EXPERIMENTAL_RENDER_QUALIFICATION OR DKR_EXPERIMENTAL_RACE_TEST)
-        # Same change as 0001 for the Apple chain, where enhanced water is off
-        # and rt64_framebuffer_renderer.cpp has no WaterProjection.h include.
-        set(render_stability_patch "${DKRPORT_ROOT}/patches/rt64/staged/0001-render-stability.patch")
-        if(APPLE AND NOT DKR_ENHANCED_WATER)
-            set(render_stability_patch "${DKRPORT_ROOT}/patches/rt64/staged/0006-render-stability-apple.patch")
-        endif()
         dkr_stage_patch(
             rt64
             "${rt64_chain}"
@@ -1028,7 +1038,6 @@ if(DKR_RUNTIME_BUILD_RT64)
             HEADERS src/render/rt64_generated_mips.h
             KEEP_INCLUDE_DIRECTORIES
         )
-        set(rt64_texture_chain "${CMAKE_BINARY_DIR}/generated/rt64-render-stability")
         dkr_stage_patch(
             rt64
             "${rt64_chain}"
@@ -1037,24 +1046,45 @@ if(DKR_RUNTIME_BUILD_RT64)
             src/hle/rt64_present_queue.cpp
             KEEP_INCLUDE_DIRECTORIES
         )
+        dkr_stage_patch(
+            rt64
+            "${CMAKE_BINARY_DIR}/generated/rt64-render-stability"
+            rt64-frame-textures
+            "${DKRPORT_ROOT}/patches/rt64/staged/0021-frame-textures.patch"
+            src/render/rt64_framebuffer_renderer.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+        # Upload batching uses the rollback state layout and its tracing hooks.
+        dkr_stage_patch(
+            rt64
+            "${rt64_texture_chain}"
+            rt64-software-framebuffer-upload
+            "${DKRPORT_ROOT}/patches/rt64/staged/0018-batch-software-framebuffer-uploads.patch"
+            src/hle/rt64_state.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+        dkr_stage_patch(
+            rt64
+            "${rt64_chain}"
+            rt64-software-framebuffer-counters
+            "${DKRPORT_ROOT}/patches/rt64/staged/0019-defer-software-framebuffer-counters.patch"
+            src/hle/rt64_framebuffer_manager.cpp
+            src/render/rt64_native_target.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+    else()
+        dkr_stage_patch(
+            rt64
+            "${rt64_chain}"
+            rt64-render-stability
+            "${render_stability_patch}"
+            src/render/rt64_texture_cache.cpp
+            HEADERS src/render/rt64_generated_mips.h
+            ONLY_LISTED_FILES
+            KEEP_INCLUDE_DIRECTORIES
+        )
     endif()
-    dkr_stage_patch(
-        rt64
-        "${rt64_texture_chain}"
-        rt64-software-framebuffer-upload
-        "${DKRPORT_ROOT}/patches/rt64/staged/0018-batch-software-framebuffer-uploads.patch"
-        src/hle/rt64_state.cpp
-        KEEP_INCLUDE_DIRECTORIES
-    )
-    dkr_stage_patch(
-        rt64
-        "${rt64_chain}"
-        rt64-software-framebuffer-counters
-        "${DKRPORT_ROOT}/patches/rt64/staged/0019-defer-software-framebuffer-counters.patch"
-        src/hle/rt64_framebuffer_manager.cpp
-        src/render/rt64_native_target.cpp
-        KEEP_INCLUDE_DIRECTORIES
-    )
+    # Menu preloads rely on the generated-mips overload from render stability.
     dkr_stage_patch(
         rt64
         "${rt64_texture_chain}"
@@ -1081,11 +1111,32 @@ if(DKR_RUNTIME_BUILD_RT64)
     )
     dkr_stage_patch(
         rt64
-        "${rt64_chain}"
-        rt64-ready-waits
-        "${DKRPORT_ROOT}/patches/rt64/staged/0010-renderer-ready-waits.patch"
-        src/hle/rt64_present_queue.cpp
-        src/hle/rt64_workload_queue.cpp
+        "${CMAKE_BINARY_DIR}/generated/rt64-batched-menu-preloads"
+        rt64-warm-replacement-images
+        "${DKRPORT_ROOT}/patches/rt64/staged/0020-warm-replacement-images.patch"
+        src/render/rt64_texture_cache.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    # Android's earlier memory-pressure stage replaces the eviction loop.
+    # Keep its dynamic budget when deciding whether animation frames can stay resident.
+    set(animation_residency_patch "${DKRPORT_ROOT}/patches/rt64/staged/0022-animation-residency.patch")
+    if(ANDROID)
+        set(animation_residency_patch "${DKRPORT_ROOT}/patches/rt64/staged/0022-animation-residency-android.patch")
+    endif()
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/rt64-warm-replacement-images"
+        rt64-animation-residency
+        "${animation_residency_patch}"
+        src/render/rt64_texture_cache.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/rt64-animation-residency"
+        rt64-opening-texture-fence
+        "${DKRPORT_ROOT}/patches/rt64/staged/0024-opening-texture-fence.patch"
+        src/render/rt64_texture_cache.cpp
         KEEP_INCLUDE_DIRECTORIES
     )
     dkr_stage_patch(
@@ -1104,30 +1155,70 @@ if(DKR_RUNTIME_BUILD_RT64)
         src/render/rt64_raster_shader_cache.cpp
         KEEP_INCLUDE_DIRECTORIES
     )
-    dkr_stage_patch(
-        rt64
-        "${CMAKE_BINARY_DIR}/generated/rt64-ready-waits"
-        rt64-workload-pass-profile
-        "${DKRPORT_ROOT}/patches/rt64/staged/0013-profile-workload-render-passes.patch"
-        src/hle/rt64_workload_queue.cpp
-        KEEP_INCLUDE_DIRECTORIES
-    )
-    dkr_stage_patch(
-        rt64
-        "${CMAKE_BINARY_DIR}/generated/rt64-ready-waits"
-        rt64-present-trace
-        "${DKRPORT_ROOT}/patches/rt64/staged/0020-trace-presented-frame-source.patch"
-        src/hle/rt64_present_queue.cpp
-        KEEP_INCLUDE_DIRECTORIES
-    )
-    dkr_stage_patch(
-        rt64
-        "${CMAKE_BINARY_DIR}/generated/rt64-workload-pass-profile"
-        rt64-workload-trace
-        "${DKRPORT_ROOT}/patches/rt64/staged/0021-trace-raster-workloads.patch"
-        src/hle/rt64_workload_queue.cpp
-        KEEP_INCLUDE_DIRECTORIES
-    )
+    # The queue patches require the rollback retirement and pacing stages.
+    # Keep the original queues for builds without those stages.
+    if(DKR_EXPERIMENTAL_RENDER_QUALIFICATION OR DKR_EXPERIMENTAL_RACE_TEST)
+        dkr_stage_patch(
+            rt64
+            "${rt64_chain}"
+            rt64-ready-waits
+            "${DKRPORT_ROOT}/patches/rt64/staged/0010-renderer-ready-waits.patch"
+            src/hle/rt64_present_queue.cpp
+            src/hle/rt64_workload_queue.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+        dkr_stage_patch(
+            rt64
+            "${CMAKE_BINARY_DIR}/generated/rt64-ready-waits"
+            rt64-workload-pass-profile
+            "${DKRPORT_ROOT}/patches/rt64/staged/0013-profile-workload-render-passes.patch"
+            src/hle/rt64_workload_queue.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+        dkr_stage_patch(
+            rt64
+            "${CMAKE_BINARY_DIR}/generated/rt64-ready-waits"
+            rt64-present-trace
+            "${DKRPORT_ROOT}/patches/rt64/staged/0020-trace-presented-frame-source.patch"
+            src/hle/rt64_present_queue.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+        dkr_stage_patch(
+            rt64
+            "${CMAKE_BINARY_DIR}/generated/rt64-workload-pass-profile"
+            rt64-workload-trace
+            "${DKRPORT_ROOT}/patches/rt64/staged/0021-trace-raster-workloads.patch"
+            src/hle/rt64_workload_queue.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+        dkr_stage_patch(
+            rt64
+            "${CMAKE_BINARY_DIR}/generated/rt64-present-trace"
+            rt64-delivery26
+            "${DKRPORT_ROOT}/patches/rt64/staged/rt64-delivery26.patch"
+            src/hle/rt64_present_queue.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+        dkr_stage_patch(
+            rt64
+            "${CMAKE_BINARY_DIR}/generated/rt64-workload-trace"
+            rt64-interpolation26
+            "${DKRPORT_ROOT}/patches/rt64/staged/rt64-interpolation26.patch"
+            src/hle/rt64_workload_queue.cpp
+            KEEP_INCLUDE_DIRECTORIES
+        )
+        # RT64 otherwise builds as C++17. These two translation units use
+        # atomic_ref to retain the queue layout shared with the rest of RT64.
+        set_property(
+            SOURCE
+                "${CMAKE_BINARY_DIR}/generated/rt64-delivery26/src/hle/rt64_present_queue.cpp"
+                "${CMAKE_BINARY_DIR}/generated/rt64-interpolation26/src/hle/rt64_workload_queue.cpp"
+                TARGET_DIRECTORY
+                rt64
+            APPEND
+            PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/std:c++20,-std=c++20>"
+        )
+    endif()
     if(DKR_ENHANCED_WATER)
         dkr_stage_patch(
             rt64
@@ -1141,24 +1232,13 @@ if(DKR_RUNTIME_BUILD_RT64)
     if((DKR_EXPERIMENTAL_RENDER_QUALIFICATION OR DKR_EXPERIMENTAL_RACE_TEST) AND DKR_ENHANCED_WATER)
         dkr_stage_patch(
             rt64
-            "${CMAKE_BINARY_DIR}/generated/rt64-render-stability"
+            "${CMAKE_BINARY_DIR}/generated/rt64-frame-textures"
             rt64-water-sample-support
             "${DKRPORT_ROOT}/patches/rt64/staged/0014-reuse-water-sample-support.patch"
             src/render/rt64_framebuffer_renderer.cpp
             KEEP_INCLUDE_DIRECTORIES
         )
     endif()
-    # RT64 otherwise builds as C++17. These two translation units use
-    # atomic_ref to retain the queue layout shared with the rest of RT64.
-    set_property(
-        SOURCE
-            "${CMAKE_BINARY_DIR}/generated/rt64-present-trace/src/hle/rt64_present_queue.cpp"
-            "${CMAKE_BINARY_DIR}/generated/rt64-workload-trace/src/hle/rt64_workload_queue.cpp"
-            TARGET_DIRECTORY
-            rt64
-        APPEND
-        PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/std:c++20,-std=c++20>"
-    )
     dkr_stage_patch(
         rt64
         "${rt64_chain}"
@@ -1172,6 +1252,14 @@ if(DKR_RUNTIME_BUILD_RT64)
         "${rt64_chain}"
         rt64-texture-capture
         "${DKRPORT_ROOT}/patches/rt64/staged/0004-texture-capture-observer.patch"
+        src/hle/rt64_rdp_tmem.cpp
+        KEEP_INCLUDE_DIRECTORIES
+    )
+    dkr_stage_patch(
+        rt64
+        "${CMAKE_BINARY_DIR}/generated/rt64-texture-capture"
+        rt64-water-frame-alias
+        "${DKRPORT_ROOT}/patches/rt64/staged/0023-water-frame-alias.patch"
         src/hle/rt64_rdp_tmem.cpp
         KEEP_INCLUDE_DIRECTORIES
     )
@@ -1493,6 +1581,13 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
             src/game/runtime_rice_texture_import.cpp
             src/game/runtime_texture_packs.cpp
             src/game/runtime_ui.cpp
+            src/game/track_lab/editor.cpp
+            src/game/track_lab/export.cpp
+            src/game/track_lab/import.cpp
+            src/game/track_lab/library_ui.cpp
+            src/game/track_lab/modelling.cpp
+            src/game/track_lab/viewport.cpp
+            src/game/track_lab/workshop.cpp
             src/game/vehicle_rt64.cpp
             "${DKR_RT64_SOURCE}/src/contrib/imgui/backends/imgui_impl_sdlrenderer2.cpp"
         )
@@ -1524,6 +1619,19 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
             VERBATIM
         )
         target_sources(DKRPortGameCore PRIVATE "${preview_blob}.c")
+        foreach(fix IN ITEMS side_b_speedway)
+            set(course_fix "${CMAKE_CURRENT_LIST_DIR}/resources/course-fixes/${fix}.zip")
+            set(blob "${CMAKE_CURRENT_BINARY_DIR}/generated/${fix}")
+            add_custom_command(
+                OUTPUT "${blob}.c" "${blob}.h"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+                COMMAND file_to_c "${course_fix}" "dkr_fix_${fix}" "${blob}.c" "${blob}.h"
+                DEPENDS "${course_fix}" file_to_c
+                VERBATIM
+            )
+            target_sources(DKRPortGameCore PRIVATE "${blob}.c")
+        endforeach()
+        set_property(SOURCE src/game/runtime_code_mods.cpp APPEND PROPERTY COMPILE_DEFINITIONS DKR_BUILTIN_COURSE_FIXES)
     endif()
     dkr_guest_symbols(DKRPortGameCore)
     if(NOT DKR_RUNTIME_BUILD_GENERATED)
@@ -1603,6 +1711,10 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
     # maintenance) and the Mod Store's in-game image overlay.
     dkr_add_localisation()
     include(cmake/CrashReports.cmake)
+    option(DKR_DIAGNOSTIC_LOG_DELIVERY "Enable the approved authenticated manual diagnostic service" OFF)
+    if(DKR_DIAGNOSTIC_LOG_DELIVERY)
+        set_property(SOURCE src/game/mod_store.cpp APPEND PROPERTY COMPILE_DEFINITIONS DKR_DIAGNOSTIC_LOG_DELIVERY=1)
+    endif()
     dkr_add_crash_reports()
     target_link_libraries(DKRPortGameCore PRIVATE DKRLocalisation DKRCrashReports)
     target_sources(DKRPortGameCore PRIVATE src/game/mod_store/overlay_images.cpp)
@@ -2015,6 +2127,28 @@ if(
 )
     target_link_libraries(DKRPortGameCore PRIVATE DKRExperimentalOwnedGame)
 endif()
+if(TARGET DKRPortGame AND DKR_EXPERIMENTAL_RACE_TEST AND DKR_NETPLAY_WEBRTC AND NOT ANDROID AND NOT APPLE)
+    # Opt-in local fixture. Its synthetic directory has no link into the game or packages.
+    add_executable(DKRTrophyFixture EXCLUDE_FROM_ALL tests/trophy_fixture.cpp)
+    target_compile_features(DKRTrophyFixture PRIVATE cxx_std_20)
+    target_include_directories(DKRTrophyFixture PRIVATE "$<TARGET_PROPERTY:DKRPortGameCore,INCLUDE_DIRECTORIES>")
+    target_compile_definitions(DKRTrophyFixture PRIVATE "$<TARGET_PROPERTY:DKRPortGameCore,COMPILE_DEFINITIONS>")
+    target_compile_options(DKRTrophyFixture PRIVATE "$<TARGET_PROPERTY:DKRPortGameCore,COMPILE_OPTIONS>")
+    target_link_directories(DKRTrophyFixture PRIVATE "$<TARGET_PROPERTY:DKRPortGame,LINK_DIRECTORIES>")
+    target_link_libraries(
+        DKRTrophyFixture
+        PRIVATE DKRPortGameCore "$<LINK_ONLY:$<TARGET_PROPERTY:DKRPortGameCore,LINK_LIBRARIES>>"
+    )
+    if(TARGET DKRFilePickerClient)
+        target_link_libraries(DKRTrophyFixture PRIVATE DKRFilePickerClient)
+    endif()
+    if(WIN32)
+        set_target_properties(DKRTrophyFixture PROPERTIES WIN32_EXECUTABLE TRUE)
+        if(MSVC)
+            target_link_options(DKRTrophyFixture PRIVATE /STACK:8388608)
+        endif()
+    endif()
+endif()
 if(TARGET DKRPortGame AND DKR_RUNTIME_BUILD_RT64 AND NOT APPLE)
     set(DKR_PRESENTATION_PROBE_SOURCES ${DKR_GAME_SOURCES})
     list(REMOVE_ITEM DKR_PRESENTATION_PROBE_SOURCES src/game/game_main.cpp)
@@ -2049,6 +2183,15 @@ if(TARGET DKRPortGame AND DKR_RUNTIME_BUILD_RT64 AND NOT APPLE)
             set(DKR_INTERACTIVE_TARGET DKRExperimentalRaceTest)
             set(DKR_INTERACTIVE_SOURCE src/game/netplay/experimental_race_frontend.cpp)
             set(DKR_PRIVATE_PRESENTATION_SOURCES ${DKR_PRESENTATION_PROBE_SOURCES})
+            # Match the late additions to the production presentation sources.
+            list(
+                APPEND DKR_PRIVATE_PRESENTATION_SOURCES
+                src/game/local_model_rt64.cpp
+                src/game/mod_store/overlay_images.cpp
+            )
+            if(TARGET file_to_c)
+                list(APPEND DKR_PRIVATE_PRESENTATION_SOURCES "${preview_blob}.c")
+            endif()
             add_executable(
                 ${DKR_INTERACTIVE_TARGET}
                 EXCLUDE_FROM_ALL
@@ -2057,6 +2200,9 @@ if(TARGET DKRPortGame AND DKR_RUNTIME_BUILD_RT64 AND NOT APPLE)
                 src/game/netplay/experimental_process.cpp
                 src/game/netplay/experimental_present_gate.cpp
             )
+            if(TARGET DKRFilePickerClient)
+                target_link_libraries(${DKR_INTERACTIVE_TARGET} PRIVATE DKRFilePickerClient)
+            endif()
             set_target_properties(
                 ${DKR_INTERACTIVE_TARGET}
                 PROPERTIES OUTPUT_NAME "DKR-R-RollbackTest" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
@@ -3503,6 +3649,28 @@ if(BUILD_TESTING)
     target_include_directories(DKREightHumansPolicyTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
     add_test(NAME DKREightHumansPolicy COMMAND DKREightHumansPolicyTests)
 
+    add_executable(DKRJointVenturePolicyTests tests/jointventure_policy_tests.cpp)
+    target_compile_features(DKRJointVenturePolicyTests PRIVATE cxx_std_20)
+    target_include_directories(DKRJointVenturePolicyTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
+    add_test(NAME DKRJointVenturePolicy COMMAND DKRJointVenturePolicyTests)
+    add_executable(DKRSeatReturnTests tests/seat_return_tests.cpp)
+    target_compile_features(DKRSeatReturnTests PRIVATE cxx_std_20)
+    target_link_libraries(DKRSeatReturnTests PRIVATE DKRNetplayCore)
+    add_test(NAME DKRSeatReturn COMMAND DKRSeatReturnTests)
+    add_executable(DKRAdventureTrophyHandoffTests tests/adventure_trophy_handoff_tests.cpp)
+    target_compile_features(DKRAdventureTrophyHandoffTests PRIVATE cxx_std_20)
+    target_link_libraries(DKRAdventureTrophyHandoffTests PRIVATE DKRNetplayCore)
+    add_test(NAME DKRAdventureTrophyHandoff COMMAND DKRAdventureTrophyHandoffTests)
+
+    add_executable(DKRAchievementAccountTests tests/achievement_account_tests.cpp)
+    target_compile_features(DKRAchievementAccountTests PRIVATE cxx_std_20)
+    target_include_directories(DKRAchievementAccountTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
+    add_test(NAME DKRAchievementAccount COMMAND DKRAchievementAccountTests)
+
+    add_executable(DKRRendererUploadTests tests/renderer_upload_tests.cpp)
+    target_include_directories(DKRRendererUploadTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
+    target_compile_features(DKRRendererUploadTests PRIVATE cxx_std_20)
+    add_test(NAME DKRRendererUpload COMMAND DKRRendererUploadTests)
     add_executable(DKRRendererSnapshotTests tests/renderer_snapshot_tests.cpp src/game/renderer_snapshot.cpp)
     target_include_directories(DKRRendererSnapshotTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
     add_test(NAME DKRRendererSnapshot COMMAND DKRRendererSnapshotTests)
@@ -3810,6 +3978,7 @@ if(BUILD_TESTING)
     target_include_directories(DKROnlineProfileTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
     add_test(NAME DKROnlineProfile COMMAND DKROnlineProfileTests)
     set_tests_properties(DKROnlineProfile PROPERTIES TIMEOUT 30)
+    dkr_add_look_behind_check()
     include(cmake/OnlineStability.cmake)
     dkr_add_online_stability()
     include(cmake/ModStoreCommunity.cmake)
@@ -4050,4 +4219,43 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_LIST_DIR}/tests/cmake/test_assertions.cmake"
     )
     set_tests_properties(DKRTestAssertionContract PROPERTIES TIMEOUT 120)
+endif()
+
+if(BUILD_TESTING AND NOT ANDROID AND TARGET DKRLegacyModCore)
+    add_executable(DKRTrackLabAccessTests tests/track_lab_access_tests.cpp)
+    add_executable(DKRTrackLabViewportTests tests/track_lab_viewport_tests.cpp src/game/track_lab/viewport.cpp)
+    target_compile_definitions(DKRTrackLabViewportTests PRIVATE DKR_TRACK_LAB_HEADLESS)
+    add_library(
+        DKRTrackLabTools
+        STATIC
+        src/game/track_lab/workshop.cpp
+        src/game/track_lab/export.cpp
+        src/game/track_lab/import.cpp
+    )
+    target_link_libraries(DKRTrackLabTools PUBLIC DKRLegacyModCore)
+    target_include_directories(DKRTrackLabTools PUBLIC src/game "${DKR_LIBDATACHANNEL_SOURCE}/deps/json/include")
+    add_executable(DKRTrackLabExportTests tests/track_lab_export_tests.cpp)
+    add_executable(DKRTrackLabWorkshopTests tests/track_lab_workshop_tests.cpp)
+    add_executable(DKRTrackLabImportTests tests/track_lab_import_tests.cpp)
+    add_executable(DKRTrackLabModellingTests tests/track_lab_modelling_tests.cpp src/game/track_lab/modelling.cpp)
+    target_compile_definitions(DKRTrackLabModellingTests PRIVATE DKR_TRACK_LAB_HEADLESS)
+    add_executable(
+        DKRTrackLabPreviewTests
+        tests/track_lab_preview_tests.cpp
+        src/game/custom_tracks.cpp
+        src/game/custom_music_sequence.cpp
+    )
+    foreach(
+        lab_test
+        Access
+        Viewport
+        Export
+        Workshop
+        Import
+        Modelling
+        Preview
+    )
+        target_link_libraries(DKRTrackLab${lab_test}Tests PRIVATE DKRTrackLabTools)
+        add_test(NAME DKRTrackLab${lab_test} COMMAND DKRTrackLab${lab_test}Tests)
+    endforeach()
 endif()

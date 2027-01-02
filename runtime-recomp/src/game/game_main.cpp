@@ -20,6 +20,8 @@
 #include "runtime_magic_codes.hpp"
 #include "runtime_platform.hpp"
 #include "modern_camera.hpp"
+#include "visual_assets/catalogue.hpp"
+#include "runtime_texture_packs.hpp"
 #include "runtime_portable.hpp"
 #include "updates/update_service.hpp"
 #include "updates/update_process.hpp"
@@ -56,9 +58,7 @@
 #include "netplay/session_links/qualification.hpp"
 #include <cwchar>
 #endif
-#if defined(__ANDROID__) || defined(_WIN32)
 #include "graphics_health.hpp"
-#endif
 #if defined(__ANDROID__)
 #include "../android/android_platform.hpp"
 #endif
@@ -71,6 +71,7 @@
 #endif
 #if DKR_RUNTIME_HAS_RT64
 #include "custom_tracks.hpp"
+#include "track_lab/race_sprite.hpp"
 #include "application_layout.hpp"
 #include "graphics_launch.hpp"
 #include "runtime_enhancements.hpp"
@@ -474,7 +475,8 @@ struct LaunchOptions {
     std::filesystem::path replay_path;
     std::filesystem::path ghost_replay;
     std::filesystem::path ghost_export;
-    bool legacy_adventure_scenery = false;
+    enum class Scenery { Default, Legacy, Detail };
+    Scenery adventure_scenery = Scenery::Default;
     // Developer prototype, off by default (eight_humans/policy.hpp).
     dkr::runtime::eight_humans::Mode eight_humans = dkr::runtime::eight_humans::Mode::Off;
     std::string time_trial_track;
@@ -541,8 +543,13 @@ bool ParseLaunchOptions(int argc, char** argv, LaunchOptions& options, std::stri
             }
             options.owned_check_players = unsigned(value[0] - '0');
 #endif
-        } else if (argument == "--verify-adventure-legacy-scenery") {
-            options.legacy_adventure_scenery = true;
+        } else if (argument == "--verify-adventure-legacy-scenery" || argument == "--verify-adventure-detail") {
+            using Scenery = decltype(options.adventure_scenery);
+            if (options.adventure_scenery != Scenery::Default) {
+                error = "Select one Full Game verification profile.";
+                return false;
+            }
+            options.adventure_scenery = argument == "--verify-adventure-detail" ? Scenery::Detail : Scenery::Legacy;
         } else if (argument == "--experimental-eight-humans") {
             const char* value = require_value("--experimental-eight-humans");
             if (!value)
@@ -1047,8 +1054,9 @@ int DkrMain(int argc, char** argv) {
             return 2;
         }
     }
-    if (launch.legacy_adventure_scenery && !time_trial::supports_legacy_scenery_verification()) {
-        std::fprintf(stderr, "[adventure] Legacy scenery requires Full Game verification with the v7 rules.\n");
+    using Scenery = decltype(launch.adventure_scenery);
+    if (launch.adventure_scenery != Scenery::Default && !time_trial::supports_legacy_scenery_verification()) {
+        std::fprintf(stderr, "[adventure] Scenery profiles require Full Game verification with the v7 rules.\n");
         return 2;
     }
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
@@ -1201,20 +1209,41 @@ int DkrMain(int argc, char** argv) {
             std::fprintf(stderr, "[online][launch] ignored: use --online-host or --online-join <code> "
                                  "(a valid five-character Quick Join code), without a ROM\n");
     }
-    if (launch.legacy_adventure_scenery) {
+    if (launch.adventure_scenery != Scenery::Default) {
+#if defined(__linux__) && !defined(__ANDROID__)
+        // In an isolated v7 retry, automatic CPU fallback switches the game
+        // to Accurate after the requested Modern scenery was installed.
+        // Keep the Linux verifier on Vulkan like the offline export path,
+        // including Mesa software Vulkan. Do not change ordinary play.
+        if (launch.time_trial == time_trial::Mode::Verify) {
+            auto legacy_config = ultramodern::renderer::get_graphics_config();
+            if (legacy_config.api_option == ultramodern::renderer::GraphicsApi::Auto) {
+                legacy_config.api_option = ultramodern::renderer::GraphicsApi::Vulkan;
+                ultramodern::renderer::set_graphics_config(legacy_config);
+            }
+        }
+#endif
         // Early v7 recordings didn't identify the guest scenery settings. Reproduce the
         // extended scenery profile in the isolated verifier without changing its video mode.
         namespace enh = dkr::runtime::enhancements;
         enh::set_presentation_profile(enh::PresentationProfile::Modern);
-        enh::set_view_distance_multiplier(6);
-        enh::set_keep_hub_scenery_enabled(true);
-        enh::set_keep_track_scenery_enabled(true);
-        enh::set_keep_minigame_scenery_enabled(true);
-        enh::set_scenery_retention_mode(enh::SceneryRetentionMode::FullForwardView);
-        enh::set_animated_scenery_distance_multiplier(enh::kMaximumAnimatedSceneryMultiplier);
-        enh::set_billboard_effect_distance_multiplier(enh::kMaximumBillboardEffectMultiplier);
-        enh::set_water_lava_detail_multiplier(enh::kMaximumWaterLavaDetailMultiplier);
-        std::fprintf(stderr, "[adventure] Verifying with legacy extended scenery.\n");
+        if (launch.adventure_scenery == Scenery::Detail) {
+            // The local highest-detail model selector can affect guest state.
+            // Keep the authored distances of the default Modern profile.
+            enh::set_maximum_detail_enabled(true);
+            enh::set_extended_culling_enabled(true);
+            std::fprintf(stderr, "[adventure] Verifying with Maximum Detail.\n");
+        } else {
+            enh::set_view_distance_multiplier(6);
+            enh::set_keep_hub_scenery_enabled(true);
+            enh::set_keep_track_scenery_enabled(true);
+            enh::set_keep_minigame_scenery_enabled(true);
+            enh::set_scenery_retention_mode(enh::SceneryRetentionMode::FullForwardView);
+            enh::set_animated_scenery_distance_multiplier(enh::kMaximumAnimatedSceneryMultiplier);
+            enh::set_billboard_effect_distance_multiplier(enh::kMaximumBillboardEffectMultiplier);
+            enh::set_water_lava_detail_multiplier(enh::kMaximumWaterLavaDetailMultiplier);
+            std::fprintf(stderr, "[adventure] Verifying with legacy extended scenery.\n");
+        }
     }
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
     if (rollback_bootstrap) {
@@ -1242,6 +1271,7 @@ int DkrMain(int argc, char** argv) {
     }
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
     if (owned_check) {
+        dkr::online_presentation::test_fixture::jointventure_check.store(true);
         auto& online = dkr::runtime::netplay::session();
         // A host without mods can open its signalling socket during configuration.
         const auto* local_signal = std::getenv("DKR_OWNED_CHECK_LOCAL_SIGNAL");
@@ -1559,6 +1589,27 @@ int DkrMain(int argc, char** argv) {
         .set_rumble = dkr::runtime::platform::set_rumble,
         .get_connected_device_info = dkr::runtime::platform::get_connected_device_info,
     };
+    // Offline self-test only (DKR_CHECK_MIRROR_PORTS=2..4): ports 2 to N are
+    // plugged in and mirror port 1, so one keyboard can join and drive local
+    // split screen (screenshots of "Full detail in split screen"). Never while
+    // a netplay session is active.
+    static const int mirror_ports = [] {
+        const char* value = std::getenv("DKR_CHECK_MIRROR_PORTS");
+        return value && value[0] >= '2' && value[0] <= '4' && !value[1] ? value[0] - '0' : 0;
+    }();
+    if (mirror_ports && !dkr::runtime::netplay::session().active()) {
+        std::fprintf(stderr, "[check][split-screen] ports 1 to %d mirror port 1\n", mirror_ports);
+        input_callbacks.get_input = +[](int port, std::uint16_t* buttons, float* x, float* y) {
+            if (dkr::runtime::netplay::session().active() || port < 0 || port >= mirror_ports)
+                return dkr::runtime::platform::get_input(port, buttons, x, y);
+            return dkr::runtime::platform::get_input(0, buttons, x, y);
+        };
+        input_callbacks.get_connected_device_info = +[](int port) {
+            if (dkr::runtime::netplay::session().active() || port < 0 || port >= mirror_ports)
+                return dkr::runtime::platform::get_connected_device_info(port);
+            return dkr::runtime::platform::get_connected_device_info(0);
+        };
+    }
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
     if (rollback_bootstrap) {
         input_callbacks.poll_input = +[]() {};
@@ -1645,6 +1696,12 @@ int DkrMain(int argc, char** argv) {
         // A lobby's accepted manifest, not later overlay preferences, owns
         // the simulation selection on every peer.
         const bool online_content = dkr::runtime::netplay::session().active();
+#if DKR_RUNTIME_HAS_RT64
+        // Artwork is local to the private renderer decoder in every session.
+        // Peers and replay readers retain identical course references.
+        const bool local_art = !rom_path.empty() && dkr::runtime::rom::inspect(rom_path).supported();
+        dkr::track_lab::begin_race_sprites(local_art ? rom_path : std::filesystem::path{});
+#endif
         const bool content_enabled =
             !time_trial::active() &&
             (online_content && dkr::runtime::netplay::session().view().host ? dkr::session_content::host_enabled.load()
@@ -1668,6 +1725,7 @@ int DkrMain(int argc, char** argv) {
         dkr::runtime::legacy::begin_session(nullptr);
         dkr::runtime::soundtrack::end_session();
         dkr::runtime::code_mods::reset();
+        dkr::visual::active.store(nullptr);
         dkr::runtime::camera::reset();
         bool selecting_save_owner = false;
         std::shared_ptr<const dkr::mods::online::RuntimeResources> online_mods;
@@ -1698,6 +1756,11 @@ int DkrMain(int argc, char** argv) {
                 dkr::runtime::legacy::begin_prepared(prepared_mods);
             const auto online_save = dkr::runtime::netplay::session().runtime_view();
             const auto code_set = online_mods ? online_mods->code() : prepared_mods->code;
+#if DKR_RUNTIME_HAS_RT64
+            if (content_enabled && !online_content && !online_save.active && !time_trial::active() && !online_mods)
+                dkr::visual::active.store(prepared_mods->visuals);
+            dkr::runtime::texture_packs::request_reload();
+#endif
             dkr::runtime::achievements::begin(
                 online_save.active, 0, code_set && !code_set->ordered.empty(),
                 dkr::runtime::spectators::party_enabled(&dkr::runtime::netplay::session()) ||
@@ -1716,7 +1779,7 @@ int DkrMain(int argc, char** argv) {
             dkr::runtime::code_mods::begin(code_set, registered_revision,
                                            online_save.launch_descriptor ? online_save.launch_descriptor->match_id
                                                                          : 0x444B52434F444531ULL,
-                                           online_save.active);
+                                           online_save.active, !online_mods && !time_trial::active());
             namespace soundtrack = dkr::runtime::soundtrack;
             auto soundtrack_mode = soundtrack::SessionMode::Disabled;
             if (!online_save.active && !time_trial::active() && code_set) {
@@ -1755,6 +1818,12 @@ int DkrMain(int argc, char** argv) {
                 throw dkr::mods::Error(rom_error);
             selecting_save_owner = true;
             if (time_trial::active()) {
+                int replay_width = 0, replay_height = 0;
+#if DKR_RUNTIME_HAS_RT64
+                if (auto* window = static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window()))
+                    SDL_GetWindowSize(window, &replay_width, &replay_height);
+#endif
+                time_trial::bind_graphics(replay_width, replay_height);
                 using dkr::runtime::saves::ReplaySave;
                 const auto seed = time_trial::uses_completed_adventure_save()       ? ReplaySave::CompletedAdventure
                                   : time_trial::uses_uninitialised_adventure_save() ? ReplaySave::MissingAdventure
@@ -1851,6 +1920,7 @@ int DkrMain(int argc, char** argv) {
                 dkr::runtime::legacy::begin_session(nullptr);
                 dkr::runtime::soundtrack::end_session();
                 dkr::runtime::code_mods::reset();
+                dkr::visual::active.store(nullptr);
                 dkr::runtime::camera::reset();
                 prepared_mods.reset();
                 if (dkr::runtime::netplay::session().active())
@@ -1921,9 +1991,7 @@ int DkrMain(int argc, char** argv) {
         std::fprintf(stderr, "[boot] runtime initialized; waiting for first safe VI state\n");
         dkr::runtime::invites::game_running(true);
         std::atomic<bool> runtime_finished{false};
-#if defined(__ANDROID__) || defined(_WIN32)
         dkr::runtime::graphics_health::reset();
-#endif
 #if defined(__ANDROID__)
         dkr::runtime::graphics_health::resource_failure_reporter.store(
             +[](dkr::runtime::graphics_health::Stage stage, std::int32_t result) {
@@ -1952,6 +2020,7 @@ int DkrMain(int argc, char** argv) {
             owned_descriptor &&
             owned_descriptor->synchronization == dkr::runtime::netplay::SynchronizationMode::ExperimentalRollback;
         std::unique_ptr<dkr::runtime::netplay::DirectSession> local_bootstrap_session;
+        std::optional<dkr::runtime::pak::OfficialBootPak> official_boot_pak;
         auto session_configuration = configuration;
         if (owned_launch) {
             const auto initial_online = admitted_lobby->runtime_view();
@@ -1969,6 +2038,8 @@ int DkrMain(int argc, char** argv) {
                 "[lobby-start][bootstrap] match=%llu local=%u players=%u resources=%s event=begin-retail-bootstrap\n",
                 static_cast<unsigned long long>(owned_descriptor->match_id), unsigned(initial_online.local_slot),
                 unsigned(owned_descriptor->player_count), online_mods ? online_mods->fingerprint().c_str() : "stock");
+            if (owned_descriptor->game_select_owner != 0)
+                official_boot_pak.emplace();
             dkr::lobby_stability::begin_bootstrap(owned_descriptor->match_id);
             local_bootstrap_session = std::make_unique<dkr::runtime::netplay::DirectSession>();
             dkr::runtime::netplay::bind_external_session(local_bootstrap_session.get());
@@ -2037,7 +2108,7 @@ int DkrMain(int argc, char** argv) {
         bool startup_wait_reported = false;
 #endif
         bool timeout_requested = false;
-#if defined(_WIN32)
+#if !defined(__ANDROID__)
         std::string graphics_error;
 #endif
         auto next_task_check = runtime_started_at;
@@ -2105,13 +2176,15 @@ int DkrMain(int argc, char** argv) {
                 dkr::runtime::android::report_task_stall(message);
             }
 #endif
-#if defined(_WIN32)
+#if !defined(__ANDROID__)
             if (const auto failure = dkr::runtime::graphics_health::failure.load(); failure && graphics_error.empty()) {
                 char message[192];
-                std::snprintf(message, sizeof(message), "Direct3D 12 stopped at %s (0x%08lX). Try Vulkan in Graphics.",
-                              dkr::runtime::graphics_health::stage_name(
-                                  static_cast<dkr::runtime::graphics_health::Stage>(failure >> 32)),
-                              static_cast<unsigned long>(static_cast<std::uint32_t>(failure)));
+                std::snprintf(
+                    message, sizeof(message),
+                    "Rendering stopped at %s (0x%08lX). Restart with fewer texture packs or lower resolution.",
+                    dkr::runtime::graphics_health::stage_name(
+                        static_cast<dkr::runtime::graphics_health::Stage>(failure >> 32)),
+                    static_cast<unsigned long>(static_cast<std::uint32_t>(failure)));
                 graphics_error = message;
                 std::fprintf(stderr, "[graphics][runtime] %s\n", message);
                 ultramodern::quit();
@@ -2139,7 +2212,7 @@ int DkrMain(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         runtime_thread.join();
-#if defined(_WIN32)
+#if !defined(__ANDROID__)
         if (!graphics_error.empty() && !runtime_failure)
             runtime_failure = std::make_exception_ptr(std::runtime_error(graphics_error));
 #endif
@@ -2154,6 +2227,7 @@ int DkrMain(int argc, char** argv) {
             local_bootstrap_session.reset();
             dkr::lobby_stability::end_bootstrap();
             auto bootstrap = dkr_experimental_bootstrap_take_state();
+            official_boot_pak.reset();
             std::fprintf(
                 stderr,
                 "[lobby-start][bootstrap] match=%llu event=retail-bootstrap-ended elapsed-ms=%lld memory-bytes=%zu error=%s\n",
@@ -2230,6 +2304,7 @@ int DkrMain(int argc, char** argv) {
         }
         dkr::runtime::soundtrack::end_session();
         dkr::runtime::code_mods::reset();
+        dkr::visual::active.store(nullptr);
         dkr::runtime::camera::reset();
         dkr::runtime::legacy::begin_session(nullptr);
         if (registered_revision == dkr::runtime::rom::Revision::UsV80) {
@@ -2319,8 +2394,9 @@ int DkrMain(int argc, char** argv) {
             dkr::runtime::ui::reset_lifecycle_request();
             const bool software_launcher_return =
                 return_from_time_trial || !startup_error.empty() ||
-                dkr::runtime::launcher_surface_recovery(owned_failed, return_from_owned,
-                                                        !mod_failure.empty() || !save_failure.empty());
+                dkr::runtime::launcher_surface_recovery(
+                    owned_failed, return_from_owned, !mod_failure.empty() || !save_failure.empty(),
+                    lifecycle_request == dkr::runtime::ui::LifecycleRequest::StopGame);
             dkr::session_content::end();
             const auto startup =
                 dkr::runtime::ui::run_startup_screen(static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window()),
@@ -2404,11 +2480,38 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     std::vector<char*> arguments;
     for (auto& value : text)
         arguments.push_back(value.data());
-    return DkrMain(count, arguments.data());
+    const int status = DkrMain(count, arguments.data());
+    const auto& classic = dkr::runtime::classic::pending;
+    if (!status && !classic.empty()) {
+        try {
+            const auto lobby = std::to_string(dkr::runtime::classic::lobby);
+            dkr::updates::Child next(classic, {"--classic-lobby", lobby}, classic.parent_path(), false, true);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[classic] %s\n", error.what());
+            return 6;
+        }
+    }
+    return status;
 }
 #else
 int main(int argc, char** argv) {
     const int status = DkrMain(argc, argv);
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+    const auto& classic = dkr::runtime::classic::pending;
+    if (!status && !classic.empty()) {
+        // Replace this process to keep the outer AppImage mounted until
+        // Classic exits, including when started with extract-and-run.
+        const auto root = classic.parent_path().parent_path().parent_path();
+        unsetenv("DKR_UPDATE_TOKEN");
+        unsetenv("DKR_UPDATE_DATA");
+        if (setenv("APPDIR", root.c_str(), 1) != 0 || chdir(root.c_str()) != 0)
+            return 6;
+        const auto lobby = std::to_string(dkr::runtime::classic::lobby);
+        execl(classic.c_str(), classic.c_str(), "--classic-lobby", lobby.c_str(), static_cast<char*>(nullptr));
+        std::perror("[classic] launch");
+        return 6;
+    }
+#endif
 #if defined(DKR_IOS)
     // UIKit's postFinishLaunch ignores this status and does not exit.
     std::exit(status);
